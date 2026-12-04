@@ -1,4 +1,4 @@
-# Plano de migração — nura-can-ai-hub: Lovable Cloud → Netlify + Supabase próprio (Revisão 3)
+# Plano de migração — nura-can-ai-hub: Lovable Cloud → Netlify + Supabase próprio (Revisão 3.1)
 
 ## Contexto
 
@@ -17,6 +17,7 @@ A aplicação (React 18 + Vite 5 + 18 Edge Functions + Postgres/Auth/Storage) ro
     - acesso restrito.
   - Antes do corte: sincronização e reconciliação com o Lovable e eliminação dos registros de teste.
   - Testes destrutivos rodam em ambientes **locais descartáveis**: Supabase CLI + Docker; se o Docker não funcionar, PostgreSQL 17 local como na Fase 0.
+- **Revisão 3.1:** a Fase 1 foi aprovada (commit `6e73e60`). Esta revisão simplifica os procedimentos e prepara a Fase 2. Os detalhes estão no novo **§0**, que prevalece sobre os trechos anteriores em caso de conflito.
 - A produção atual continua no Lovable durante todo o processo.
 - **Cada fase exige autorização explícita.** A carga remota do banco (schema e dados) só acontece com autorização específica.
 
@@ -41,6 +42,286 @@ A aplicação (React 18 + Vite 5 + 18 Edge Functions + Postgres/Auth/Storage) ro
 | D8 | Preservar documentos, chunks e arquivos; **não** alterar o processamento da base de conhecimento | Fases 2, 3 e 4 |
 | D9 | **Não** migrar o bucket `database_export_03_12_26` | Fase 3 |
 | D10 | Antes do corte: eliminar os dados de teste e fazer a restauração e reconciliação finais com o Lovable | Fase 8 |
+
+---
+
+## 0. Revisão 3.1 — simplificação e preparação da Fase 2
+
+### 0.1 Pedidos do usuário
+
+| Pedido | Como fica |
+|---|---|
+| Sem Gmail novo e sem membros novos na organização | Contas de teste em `nura-homolog-NN@example.com`. O domínio é reservado (RFC 2606) e nunca entrega e-mail. Os fluxos de e-mail (reset e troca de e-mail) são testados no **Mailpit da stack local**. Uma conta de teste já existente da equipe só entra se o usuário quiser. |
+| Testar o Session Pooler antes de exigir o Windows | **Testado; bloqueado por este ambiente** (§0.2). A carga dos dados vai para o computador Windows, como o usuário decidiu. |
+| Adiar Stripe (preços de teste), Google OAuth e provedor de IA | Adiados para as Fases 6, 5 e 4. Nenhum deles é dependência da restauração (§0.3). |
+| Isolamento efetivo **antes** da carga dos dados reais | Checklist I1–I8 executado e comprovado antes de pedir a autorização da carga (§0.5). |
+| `rls_auto_enable` | Revogar `EXECUTE` de `PUBLIC`, `anon`, `authenticated` e `service_role`, mantendo o dono `postgres` e o gatilho `ensure_rls` funcionando. O efeito é testado antes localmente e depois no remoto (§0.4, S2). |
+| Gemini × Vertex | Esclarecido em §0.6. O gate G-IA deixa de bloquear a Fase 4. |
+| Projeto único `pbmaoogulctyeclskstq`; Lovable intacto | Mantidos. |
+
+### 0.2 Teste do Session Pooler (executado, somente leitura, sem senha)
+
+- O DNS de `aws-0-` e `aws-1-sa-east-1.pooler.supabase.com` resolve para IPv4, mas o TCP direto na porta 5432 ou 6543 é recusado. Este container só sai pela internet via proxy HTTPS (até `github.com:22` falha).
+- O proxy aceita `CONNECT …pooler.supabase.com:5432` (HTTP 200). Porém, ele **re-termina TLS**:
+  - com o protocolo Postgres normal (`SSLRequest`), a conexão expira;
+  - com `sslnegotiation=direct` (TLS direto, PG 17), o TLS é encerrado com EOF.
+- **Conclusão:** o protocolo Postgres não atravessa o proxy desta sessão. O host não está bloqueado; o protocolo não é suportado. Por isso:
+  - **schema** (só código do repositório, sem dados): aplicado daqui via Supabase MCP;
+  - **dados reais**: carregados no Windows do usuário pelo Session Pooler (IPv4, porta 5432), a rota oficial do Supabase para restauração.
+
+### 0.3 Configurações indispensáveis para a Fase 2 × adiáveis
+
+**Indispensáveis (o mínimo possível):**
+
+| # | Quem | Ação | Por quê |
+|---|---|---|---|
+| U1 | Usuário | Reanexar o mesmo `.backup` nesta conversa (o sha256 é conferido) | O backup foi apagado ao fim da Fase 0. É necessário para o ensaio local completo, a lista TOC filtrada e a baseline de contagens e checksums. |
+| U2 | Usuário, no dashboard, ~2 min, depois que eu criar a função | Authentication → Auth Hooks → **Customize Access Token**: tipo Postgres, schema `homolog_guard`, função `access_token_hook`, ativar. Authentication → Sign In / Providers: **desligar "Allow new users to sign up"**. Na mesma visita, só conferir que Emails → SMTP Settings continua **desativado** (padrão). | Restrição de autenticação. Nenhuma API pública permite que eu faça isso (exigiria um token pessoal de escopo amplo). Eu verifico o resultado sozinho. |
+| U3 | Usuário, só após autorizar a carga | No Windows: baixar os binários do PostgreSQL 17 (zip da EDB, sem instalação), extrair o kit que vou enviar e executar **um** comando do PowerShell, digitando a senha do banco quando pedida | Carga dos dados reais pelo Session Pooler |
+
+A senha do banco é necessária apenas em U3. É digitada localmente e nunca vai para o chat. Se o usuário não a tiver, basta redefini-la em Settings → Database.
+
+**Adiáveis (não são dependência técnica da restauração):**
+
+| Item | Fase |
+|---|---|
+| Site URL e redirects | 5 |
+| Google OAuth | 5 |
+| Netlify | 5 |
+| Preços de teste e webhook do Stripe | 6 |
+| Chave Gemini | 4 |
+| Leitura do painel Lovable (paridade de Auth) | Antes da Fase 5 |
+| SMTP Brevo | 8 (corte) |
+| Network Restrictions | Opcional |
+
+### 0.4 Execução autônoma após a aprovação deste plano
+
+A aprovação deste plano autoriza **somente** os passos S1–S8:
+- todos os passos sem dados reais no remoto;
+- o ensaio local com o backup.
+
+A carga remota dos dados reais (S9) exige uma **nova autorização explícita**.
+
+- **S1. Stack local de referência** (Supabase CLI 3.5.0 + Docker, já validada).
+  - Reproduzir no banco local a função `public.rls_auto_enable` e o gatilho `ensure_rls` com a definição exata lida no remoto, para que o local espelhe a plataforma.
+- **S2. Restrição de `rls_auto_enable`.**
+  - Primeiro no local: `REVOKE EXECUTE ON FUNCTION public.rls_auto_enable() FROM PUBLIC, anon, authenticated, service_role;`.
+  - Provar que o gatilho continua ligando o RLS tanto ao criar tabela como `postgres` quanto como um papel **sem** `EXECUTE`. O Postgres não checa `EXECUTE` de função de gatilho no disparo; isso é demonstrado no teste, não presumido.
+  - Depois no remoto, com a mesma revogação.
+  - Verificação no remoto dentro de uma transação revertida: `BEGIN; CREATE TABLE public._rls_probe(id int); SELECT relrowsecurity …; ROLLBACK;`, sem deixar resíduo.
+  - Rodar `get_advisors` de novo: os 2 avisos devem sumir.
+- **S3. Schema remoto pelas 65 migrations (sem dados).**
+  - Criar `supabase_migrations.schema_migrations` com a mesma estrutura que o CLI 3.5.0 criou no local (lida do banco local).
+  - Aplicar cada arquivo em ordem via MCP `execute_sql`, em `BEGIN … COMMIT` junto com o registro da versão original. O CLI também aplica cada arquivo numa transação, e as 65 funcionaram assim no local.
+  - Integridade da transcrição: uma **impressão digital do schema** (md5 por classe de objeto: tabelas e colunas, constraints, índices, funções, triggers, policies, RLS, enums, grants, buckets, publicação, extensões) calculada pela mesma consulta no local e no remoto deve ser **idêntica**, excluindo apenas objetos de plataforma conhecidos.
+  - Total: 105 KB de SQL do repositório, sem PII.
+- **S4. Guarda de homologação** (`scripts/migration/15_homolog_guard.sql`, aplicado no local e no remoto).
+  - Schema `homolog_guard`, fora da Data API, com `USAGE` revogado de `anon` e `authenticated`.
+  - Tabela `allowed_emails`.
+  - Função `access_token_hook(event jsonb)`: devolve o evento inalterado se o e-mail do usuário casar com `nura-homolog-%@example.com` ou estiver na allowlist; caso contrário, devolve `{"error":{"http_code":403,"message":"Ambiente de homologação restrito"}}`.
+  - Grants conforme a documentação: `EXECUTE` e `USAGE` para `supabase_auth_admin`; revoke de `PUBLIC`, `anon` e `authenticated`.
+  - Em seguida, o usuário faz U2.
+- **S5. Prova de isolamento antes da carga** (checklist I1–I8, §0.5).
+  - Cria 2 usuários-sonda no remoto via SQL: `nura-homolog-01@example.com`, permitido, e `nura-probe-blocked@example.com`, bloqueado. Ambos com senha aleatória gerada no container.
+  - Testa o login real via `POST /auth/v1/token?grant_type=password`, com a chave publishable (pública): esperado 200 para o permitido e 403 para o bloqueado.
+  - Em seguida remove a sonda bloqueada. A conta permitida fica como conta de teste e é eliminada no corte.
+- **S6. Ensaio local completo com dados reais** (depende de U1).
+  1. Conferir o sha256 do backup.
+  2. Comparar as colunas de `auth.users`, `auth.identities` e `auth.mfa_factors` do COPY do backup com as do **remoto** (já lidas: 35, 9 e 13 colunas) e com as do local. Qualquer coluna do backup ausente no destino bloqueia o processo e é tratada antes.
+  3. Gerar `restore.list` (TOC filtrado):
+     - **entram:** `TABLE DATA` de `public.*`, `auth.users`, `auth.identities` e `auth.mfa_factors`, e `SEQUENCE SET` de `public`;
+     - **ficam fora:** todo o `storage.*`, `cron.*`, `vault.*`, `net.*`, `realtime.*`, `supabase_migrations.*`, as demais tabelas de `auth` e os papéis `sandbox_exec*`.
+  4. Executar a carga no local com **os mesmos arquivos SQL** do kit Windows:
+     - `21_wipe.sql`: confere a impressão digital do schema e as 65 versões, aborta se divergir, executa `TRUNCATE` das 30 tabelas de `public` e `DELETE FROM auth.users` (cascata);
+     - `SET LOCAL session_replication_role = replica`;
+     - dados;
+     - `22_post_load.sql`: `ANALYZE`;
+     - tudo em `psql --single-transaction -v ON_ERROR_STOP=1`.
+  5. Validar com `validate_counts.sql`:
+     - contagem e checksum por tabela sobre a lista de colunas do COPY, iguais às da baseline extraída do próprio arquivo;
+     - nenhum órfão em nenhuma FK (consulta genérica por constraint, necessária porque o modo replica não checa FK);
+     - `encrypted_password` igual na amostra.
+  6. Recarregar uma segunda vez (wipe + carga): resultado idêntico, o que prova a idempotência usada no corte.
+  7. **Prova de RLS com dados reais:**
+     - requisições REST locais com a chave publishable em todas as 30 tabelas: só as tabelas públicas por design (paridade com produção) retornam linhas;
+     - listagem dos buckets privados retorna vazio.
+     - O resultado é registrado só em contagens.
+  8. Testar o script PowerShell no container com PowerShell 7 contra a stack local, se a instalação do `pwsh` for possível. A sintaxe fica compatível com o Windows PowerShell 5.1.
+- **S7. Kit Windows** (enviado como arquivo, sem PII):
+  - `20_load_data.ps1`, `21_wipe.sql`, `22_post_load.sql`, `restore.list` e `SHA256SUMS`.
+  - O script:
+    - confere o sha256 do backup;
+    - confere `pg_restore`/`psql` ≥ 17.6, necessário para os comandos `\restrict` que o pg_dump 18 gera;
+    - faz uma pré-checagem de suporte a **zstd**. Se não houver suporte, para sem tocar no banco; o fallback é combinado com o usuário;
+    - lê a senha com `Read-Host -AsSecureString`, só no processo;
+    - exige o usuário `postgres.pbmaoogulctyeclskstq`, `sslmode=require` e o host do Session Pooler copiado do botão "Connect" do dashboard;
+    - grava `data.sql` numa pasta temporária com ACL restrita ao usuário (`icacls`);
+    - executa a mesma transação única do ensaio;
+    - apaga `data.sql` e a variável da senha ao final;
+    - imprime só contagens.
+  - Os scripts SQL e o `.ps1` também são versionados em `scripts/migration/`; o `restore.list` não é versionado, porque é específico deste backup.
+- **S8. Documentação e commit:** `docs/MIGRATION_PLAN.md` (Rev. 3.1) e os scripts no branch. Depois, relatório e **parada**.
+- **S9 (somente com autorização explícita):**
+  - o usuário executa o kit;
+  - eu valido no remoto, via MCP e REST: contagens e checksums iguais aos do ensaio, FKs, prova de RLS anônima e login de usuário real bloqueado com 403;
+  - registro de tudo apenas em agregados.
+
+### 0.4.1 Estado da execução no momento da interrupção (o worker reiniciou e o modo de planejamento voltou)
+
+**Concluído:**
+- **S1:** stack local ativa com as 65 migrations. A cópia exata de `rls_auto_enable` e `ensure_rls` foi criada no banco local. A impressão digital local foi gerada com `scripts/migration/schema_fingerprint.sql` (ainda não commitado).
+- **S2:** concluído no local e no remoto.
+  - No local, provado que o gatilho continua ligando o RLS mesmo para um papel **sem** `EXECUTE`.
+  - No remoto: ACL = `{postgres=X/postgres}`; sonda em transação revertida com `relrowsecurity = true`; zero resíduo; `get_advisors` (security) **sem nenhum aviso**.
+
+**S3 em andamento:**
+- Criada `supabase_migrations.schema_migrations` (mesma estrutura do CLI 3.5.0).
+- As migrations `20251010223212` e `20251010224124` foram aplicadas e registradas, cada uma em `BEGIN … COMMIT`.
+
+**Ajuste de método do S3 (para aprovação):** transcrever manualmente os 100 KB restantes em chamadas MCP seria fonte de erro. Adotei uma rota exata:
+1. `pg_net` foi criado já agora, em `extensions`, que é o estado final que a migration `20251015003450` produz.
+2. O próprio banco remoto baixou os 63 arquivos restantes de `raw.githubusercontent.com` no **commit fixado `6e73e60`** (repositório público). Eles ficam na tabela temporária `migration_tmp.fetch`, num schema sem acesso para `anon`, `authenticated` e `service_role`.
+3. **Resultado verificado:** 63/63 com HTTP 200 e **md5 idêntico** ao dos arquivos locais.
+
+**Próximos passos ao retomar:**
+1. Copiar o conteúdo baixado para `migration_tmp.fetch`. As respostas do `pg_net` expiram em cerca de 6 h; se tiverem expirado, refazer o download e conferir o md5 de novo.
+2. Para cada arquivo, em ordem, numa transação própria: `EXECUTE` do conteúdo e `INSERT` da versão. Foi testado localmente que `EXECUTE` aceita arquivos com várias instruções e funções `$$`; nenhum arquivo contém `CONCURRENTLY`, `VACUUM` ou `COMMIT`.
+3. Comparar a impressão digital remota com a local (excluindo apenas o schema temporário).
+4. Executar `DROP SCHEMA migration_tmp CASCADE`.
+5. Seguir com S4–S8 como planejado.
+
+**Nada de dados reais foi enviado ao remoto. O Lovable não foi tocado.**
+
+### 0.4.2 Estado da execução após o segundo reinício do worker (2026-12-04)
+
+**Concluído desde o §0.4.1**
+- **S3 concluído.**
+  - 65 versões registradas.
+  - `migration_tmp` removido.
+  - Impressão digital remota **idêntica** à local nas 14 classes. Exemplos: columns 304, constraints 72, indexes 102, policies 116, rls 30, table_grants 630, triggers 14, functions 17, buckets 6.
+- **S4 concluído no local e no remoto.**
+  - `15_homolog_guard.sql` aplicado no remoto.
+  - md5 da função (`5faaf3df…`) e ACLs da função, do schema e da tabela **idênticos** aos do local.
+  - Teste de ponta a ponta no GoTrue local: `nura-homolog-01@example.com` recebe 200 com token; `nura-probe-blocked@example.com` recebe 403 "Ambiente de homologação restrito".
+- **S5, parte que não depende de U2.** Verificado no remoto, somente leitura:
+
+| Item | Resultado |
+|---|---|
+| Tabelas em `public` | 30, nenhuma sem RLS |
+| `cron.job` | 0 |
+| `vault.secrets` | 0 |
+| `net.http_request_queue` | 0 |
+| Funções com `net.http_*` | 0 |
+| `storage.objects` | 0 |
+| `auth.users` | 0 |
+| Buckets | `blog-images` público; os outros 5 privados |
+| `pg_graphql` | ausente |
+| Referências a `dikgmythsvmdbdpjdjmc` (funções e cron) | 0 |
+| `homolog_guard` sem `USAGE` para `anon`, `authenticated` e `service_role` | sim |
+| `list_edge_functions` | vazio |
+
+**Achado do `get_advisors` (security).** São avisos WARN, **todos herdados das migrations**, com paridade com a produção Lovable:
+- `search_similar_chunks` com `search_path` mutável;
+- `vector` e `pg_trgm` no schema `public`;
+- funções `SECURITY DEFINER` executáveis por `anon`/`authenticated`.
+
+Análise das funções `SECURITY DEFINER`:
+- **Funções de trigger** (`audit_profile_access`, `block_saved_catalog_for_free`, `handle_new_user`, `update_updated_at_column`): o Postgres recusa chamá-las fora de um trigger ("trigger functions can only be called as triggers"). Não há risco real.
+- **`has_role`**: as policies a usam e são avaliadas no papel de quem chama. Revogá-la de `anon` ou `authenticated` quebraria as policies. Mantida.
+- **`get_receituario_quota`**: tem guarda `auth.uid() <> _user_id`. Mantida.
+- **`cleanup_old_webhooks()`**: **vulnerabilidade pré-existente na produção**. Qualquer anônimo pode chamar `/rest/v1/rpc/cleanup_old_webhooks` e apagar registros de dedupe com mais de 30 dias.
+  - Impacto na homologação: nulo, porque `processed_webhooks` tem 0 linhas no backup e nenhuma function está implantada.
+  - Nenhum código chama essa função via RPC: o grep encontrou só `consume/get/refund_receituario_quota` e `upsert_user_plan`.
+  - **Proposta:** incluir na migration aditiva da Fase 4A `REVOKE EXECUTE ON FUNCTION public.cleanup_old_webhooks() FROM PUBLIC, anon, authenticated;`. Não altero agora, para manter a paridade de schema com o export usado na carga.
+
+**Próximos passos ao retomar (sem novas autorizações)**
+1. **U2 (usuário, dashboard, cerca de 2 min):**
+   - Authentication → Auth Hooks → Customize Access Token → Postgres → `homolog_guard.access_token_hook` → ativar;
+   - Sign In / Providers → desligar "Allow new users to sign up";
+   - conferir que SMTP Settings continua desativado.
+2. **S5, restante (após U2):**
+   - criar as 2 sondas via SQL;
+   - `POST /auth/v1/token`: esperado 200 e 403;
+   - remover a sonda bloqueada e trocar a senha da conta permitida por um valor aleatório descartado;
+   - `GET /auth/v1/settings` deve mostrar `disable_signup=true`;
+   - `GET /storage/v1/object/list/<bucket privado>` anônimo deve voltar vazio.
+3. **S6 (após U1, o backup reanexado):** ensaio local completo.
+4. **S7:** kit Windows (exige o backup para gerar o `restore.list`).
+5. **S8:** documentação, commit e relatório.
+
+**Procedimento de carga pronto e testado** (S6/S7, parte que não depende do backup):
+- **Permissão:** o papel `postgres` não é superusuário, mas o Supabase o autoriza a usar `session_replication_role` (`supautils.privileged_role_allowed_configs`). Confirmado no remoto com `SET LOCAL` numa transação, sem efeito persistente. É a mesma técnica do guia oficial de restauração do Supabase.
+- **`21_wipe.sql`:**
+  - exige transação explícita;
+  - aborta antes de alterar qualquer coisa se: o schema `homolog_guard` estiver ausente, houver ≠ 65 migrations ou a última ≠ `20260516000001`, ou a impressão digital agregada do schema ≠ `743c2c56…`. O bloco da impressão digital é cópia literal, verificada por `diff`, de `schema_fingerprint.sql`;
+  - `TRUNCATE` das 30 tabelas de `public`;
+  - `DELETE FROM auth.users`, ainda com as cascatas de FK ativas;
+  - `SET LOCAL session_replication_role = replica`.
+- **`22_post_load.sql`:**
+  - volta para `origin`;
+  - verifica as **47** FKs de `public` e `auth`, com semântica MATCH SIMPLE. Um único órfão aborta a transação inteira;
+  - `ANALYZE` de `public`;
+  - imprime só contagens.
+- **`20_load_data.ps1`** (ASCII puro, compatível com Windows PowerShell 5.1 e PowerShell 7):
+  - confere `SHA256SUMS` e o sha256 do backup;
+  - exige `pg_restore`/`psql` ≥ 17.6, da mesma versão principal;
+  - valida o host do pooler;
+  - gera `data.sql` numa pasta temporária com `icacls` e verifica que, fora dos blocos COPY, só há `SET`, `set_config`, `setval` ou `\restrict`, e que o número de COPY é igual ao do `restore.list`;
+  - faz uma leitura prévia do destino;
+  - pede confirmação digitando o ref do projeto;
+  - executa em transação única (`-1`, `-P pager=off`);
+  - limpa a senha, as variáveis `PG*` e a pasta temporária.
+- **Testes locais**, com um dump sintético zstd da stack local contendo só um usuário fictício `@example.com`, e uma cópia do script em que somente 5 constantes de destino mudam (verificado por `diff`):
+
+| Caso | Resultado |
+|---|---|
+| Sem `-1` | Aborta sem alterar nada |
+| Carga positiva | `handle_new_user` não dispara; `updated_at` original preservado |
+| Órfão de FK | Aborta e o estado fica inalterado |
+| Recarga | Resultado idêntico |
+| PowerShell: stdin redirecionado | Erro explícito (sem a verificação, o `Read-Host -AsSecureString` encerrava o script em silêncio, com código 0) |
+| PowerShell: confirmação errada | Nada é alterado |
+| PowerShell: processo morto no meio da carga | Rollback |
+| PowerShell: execução completa | Exit 0, contagens impressas, pasta temporária removida |
+
+  Correção encontrada no teste: o pager do `psql` travava a saída; resolvido com `-P pager=off`.
+- **Binários Windows:** a página oficial da EDB (https://www.enterprisedb.com/download-postgresql-binaries) oferece o zip "Windows x86-64" do PostgreSQL **17.12**, sem instalador. O postgresql.org remete a ela ("Advanced users can also download a zip archive of the binaries, without the installer"). O suporte a zstd desses binários **não** está documentado ali. Por isso o script gera o `data.sql` antes de conectar: se a compressão não for suportada, ele para sem tocar no banco.
+
+Ainda dependem do backup (U1): o `restore.list` real, a comparação das colunas de `auth` do COPY com o remoto, a baseline de contagens e checksums (`validate_counts.sql`) e o ensaio local com os dados reais.
+
+**Nenhum dado real foi enviado ao remoto. O Lovable não foi tocado.**
+
+### 0.5 Checklist de isolamento — tudo verificado antes da carga (S5)
+
+| # | Controle | Como é garantido | Como é verificado (por mim) |
+|---|---|---|---|
+| I1 | Autenticação restrita | Hook de access token com allowlist; cadastro público desligado | Login 200/403 das sondas; `GET /auth/v1/settings` com `disable_signup=true`, `anonymous_users=false` e Google desligado (hoje: `false`, `false`, `false`) |
+| I2 | RLS | As 30 tabelas com RLS e policies (paridade); `ensure_rls` ativo | Consulta em `pg_class.relrowsecurity` e nas policies; `get_advisors` (security) sem erro |
+| I3 | Acesso anônimo às APIs | Só `public` e `graphql_public` são expostos; `pg_graphql` **não** está instalado; `homolog_guard` fora da API | Lista de policies com `anon`/`public` e de funções `SECURITY DEFINER` executáveis por `anon`; prova REST com dados reais no ensaio local (S6.7) e no remoto após a carga |
+| I4 | Storage | 6 buckets das migrations; só `blog-images` público (paridade); nenhum objeto até a Fase 3 | Configuração dos buckets e das policies; listagem anônima de bucket privado vazia |
+| I5 | E-mails reais | SMTP padrão do Supabase, que só entrega à equipe (documentado); nenhuma Edge Function e nenhuma chave Brevo | O usuário confere o SMTP desativado em U2; `list_edge_functions` vazio |
+| I6 | Operações financeiras | Nenhuma function implantada e nenhum secret Stripe; webhook live do Lovable intocado | `list_edge_functions` vazio; nenhum secret criado por mim |
+| I7 | Tarefas agendadas | Migrations sem `cron.schedule` (Fase 1); nenhuma trigger com `pg_net` (verificado por grep) | `cron.job` = 0; `vault.secrets` = 0 |
+| I8 | Produção Lovable intacta | Nenhuma chamada ao projeto antigo | Nenhum host `dikgmythsvmdbdpjdjmc` em `cron`, funções ou configurações (consulta) |
+
+**Simplificação:** a auditoria CDC durante a homologação (antigo H6) foi **removida**. A eliminação dos dados de teste é provada pelo wipe e recarga do export novo no corte, com checksums iguais. O CDC continua previsto apenas para o rollback pós-corte (§4).
+
+### 0.6 Gemini × Vertex AI (esclarecimento e correção)
+
+**O Gemini API atende tecnicamente.** São os mesmos modelos, com streaming e entrada de imagem. A Fase 4 usa o Gemini API direto, no nível pago.
+
+**Por que o Vertex havia sido citado:** a [página de ZDR do Gemini](https://aistudio.google.com/docs/zdr) diz: *"If your workload requires guaranteed zero data retention or enterprise data processing agreements, use Vertex AI."* O Vertex só se justificaria se fossem exigidos retenção zero garantida, DPA corporativo do Google Cloud ou residência de dados por região. Não é necessário agora.
+
+**Correção da Rev. 2:** eu havia sugerido o Vertex como saída caso a cláusula médica do Gemini API vetasse o uso. Isso estava **impreciso**. Os [Service Specific Terms do Google Cloud](https://cloud.google.com/terms/service-terms), §20(e) "Healthcare Restrictions", têm restrição equivalente: *"Customer will not … use the Generative AI Services for clinical purposes"*, e acrescentam *"non-clinical research, scheduling, or other administrative tasks is not restricted"*. O Vertex não resolveria a cláusula médica.
+
+**Decisão do titular:** o usuário declara que o NuraCan é um app científico, sem finalidade clínica. O gate G-IA deixa de bloquear a Fase 4 e fica registrado como decisão do titular.
+
+**Para registro, com honestidade:** o prompt de `generate-prescription` fala em "raciocínio clínico (prontuário → evidência → catálogo → receita)" e "sugestão de receituário" (`supabase/functions/generate-prescription/index.ts:720,864`), e grava `patient_name`. Ao mesmo tempo, declara servir à "educação e suporte à decisão profissional" e nunca aconselhar pacientes diretamente (`:688`), e afirma que "a prescrição final cabe ao médico responsável" (`:720`). A interpretação jurídica é do titular; não altero o código nem os prompts (sem mudança de comportamento).
+
+**Requisitos que permanecem** (privacidade, não a cláusula médica):
+- **somente nível pago**: nos serviços não pagos, os termos preveem uso para melhoria do produto e revisão humana;
+- sem File API, cache explícito, grounding ou `store`;
+- logs sem conteúdo.
 
 ---
 
@@ -122,7 +403,7 @@ A aplicação (React 18 + Vite 5 + 18 Edge Functions + Postgres/Auth/Storage) ro
 - Extensões instaladas: pgcrypto, supabase_vault, uuid-ossp e pg_stat_statements.
 - Disponíveis: vector 0.8.2, pg_cron 1.6.4, pg_net 0.20.4 e pg_trgm 1.6.
 
-**Restrição de rede desta sessão (verificado):** o container na nuvem **não** alcança o Postgres remoto. A porta TCP 5432 do pooler recusa a conexão e o host direto é somente IPv6. Por isso:
+**Restrição de rede desta sessão (verificado; detalhes do teste do Session Pooler em §0.2):** o container na nuvem **não** alcança o Postgres remoto. Não há TCP direto, e o proxy re-termina TLS, o que impede o protocolo Postgres. Por isso:
 - o DDL (sem dados) pode ser aplicado daqui via Supabase MCP;
 - a **carga de dados reais** roda **no computador do usuário**, onde o backup já está: por Remote Control, com a aprovação dele, ou por um script que ele executa;
 - o Storage é copiado daqui via HTTPS. As credenciais são injetadas pelo proxy (`request_credential`) e nunca passam pelo chat.
@@ -163,7 +444,7 @@ A aplicação (React 18 + Vite 5 + 18 Edge Functions + Postgres/Auth/Storage) ro
 | **Produção** | O **mesmo** `pbmaoogulctyeclskstq` após o corte | Reais (export novo do Lovable no corte), sem nenhum dado de teste | Operação definitiva |
 
 **Serviços externos**
-- Gemini API (gate G-IA).
+- Gemini API, nível pago (§0.6).
 - Stripe: chaves de teste na homologação, live só após o corte.
 - Brevo: bloqueado na homologação, exceto para a allowlist.
 - Netlify.
@@ -202,7 +483,7 @@ Os secrets são cadastrados **pelo usuário no dashboard**, nunca pelo chat.
     - o `cron.schedule(...)` com a URL do projeto antigo e o JWT anon passa a ser um comentário explicando que o job é criado por `scripts/migration/50_cron.sql` (Vault, `x-internal-secret`, desativado até o corte);
     - sem isso, o projeto novo chamaria a **produção Lovable** a cada hora.
   - `20251030024109`: `INSERT … SELECT … WHERE EXISTS (SELECT 1 FROM auth.users WHERE id = …)`. Num banco vazio é um no-op; o papel admin chega com os dados restaurados.
-  - Registrar em `supabase/MIGRATIONS_RECONCILIATION.md` (fora da pasta de migrations, para o CLI não tentar interpretá-lo):
+  - Registrar em `supabase/migrations/README.md`:
     - que esses 3 arquivos divergem do texto aplicado no Lovable, e por quê;
     - que as 3 migrations nunca registradas (`20260505000001`, `20260510000001`, `20260516000001`) serão registradas normalmente no projeto novo.
 - **E3. Validar localmente a cadeia de 65 migrations.**
@@ -217,7 +498,7 @@ Os secrets são cadastrados **pelo usuário no dashboard**, nunca pelo chat.
 - **E6.** Atualizar `docs/MIGRATION_PLAN.md` com esta Revisão 3; commit e push no branch `claude/dazzling-hopper-jjq0aq`, com `git show --stat` mostrando apenas os arquivos previstos.
 - **E7.** Parar e entregar o relatório e a lista de ações manuais.
 
-**Ações manuais do usuário** (instruções sequenciais detalhadas entregues no relatório da Fase 1)
+**Ações manuais do usuário** — *substituídas pelo §0.3 (Rev. 3.1). Esta tabela fica só como histórico: M2 foi cancelado; M3, M5, M8, M9 e M10 foram adiados; M7 passou a ser U3.*
 
 | # | Ação | Detalhes |
 |---|---|---|
@@ -243,7 +524,7 @@ Os secrets são cadastrados **pelo usuário no dashboard**, nunca pelo chat.
 ### §3.H — Estratégia de homologação com dados reais no projeto único
 
 **H1. Contas de homologação**
-- Contas novas e marcadas, sem colidir com usuários reais: e-mails da caixa M2 com sufixo `+nurahomologNN`, mais contas criadas pelo próprio fluxo `validate-signup` → `complete-profile`.
+- Contas novas e marcadas, sem colidir com usuários reais: `nura-homolog-NN@example.com` (domínio reservado, que nunca entrega e-mail). Elas são criadas pelo próprio fluxo `validate-signup` → `complete-profile` depois da Fase 4A, ou via SQL nas sondas do §0.4. Os fluxos que dependem de receber e-mail são testados no Mailpit da stack local.
 - Os perfis cobrem: gratuito, médico, veterinário, jurídico, especialista e admin (o papel admin é atribuído manualmente a uma conta de teste).
 - Ficam registradas na tabela `homolog_guard.allowed_emails`.
 - 2 ou 3 contas reais da equipe podem ser adicionadas temporariamente à allowlist, só para provar o login com senha antiga e o login Google com o mesmo `user_id`, com o consentimento dos titulares.
@@ -258,7 +539,7 @@ Os secrets são cadastrados **pelo usuário no dashboard**, nunca pelo chat.
 - Network Restrictions opcional no banco (M6).
 
 **H3. E-mails reais bloqueados**
-- Auth: sem SMTP próprio, as mensagens chegam só ao time (M1/M2).
+- Auth: sem SMTP próprio, as mensagens chegam só a membros da equipe. As contas de teste usam `@example.com` e não recebem e-mail; os fluxos de e-mail são testados no Mailpit local.
 - Edge Functions (guarda na Fase 4A, `_shared/env.ts`): com `APP_ENV=homolog`:
   - `send-cancellation-email` envia apenas para `HOMOLOG_EMAIL_ALLOWLIST`; os demais destinatários são suprimidos com log técnico e resposta 200;
   - a sincronização de contatos Brevo (`validate-signup:249`, `complete-profile:254`) é desativada.
@@ -274,21 +555,20 @@ Os secrets são cadastrados **pelo usuário no dashboard**, nunca pelo chat.
 - `50_cron.sql` cria o job com `active := false`.
 - Um teste manual do cron só roda depois de uma consulta prévia confirmar que todas as `cancellation_requests` vencidas pertencem a contas de teste.
 
-**H6. Auditoria de isolamento (CDC)**
-- Antes da carga de dados, instalar `migration_audit.change_log` (trigger `AFTER INSERT/UPDATE/DELETE` em `public`, `auth.users` e `auth.identities`), acessível só ao `postgres`.
-- Antes do corte, um relatório agregado prova que as linhas tocadas pertencem a contas de teste, ou são efeitos documentados (ex.: `last_sign_in_at` das contas reais da equipe).
-- O mesmo mecanismo é reaproveitado no rollback (§4).
+**H6. (Removido na Rev. 3.1.)** A auditoria CDC durante a homologação foi retirada para simplificar. A prova de eliminação dos dados de teste é o wipe e a recarga do export novo, com checksums iguais (Fase 8). O CDC permanece apenas para o rollback pós-corte (§4).
 
 **H7. Privacidade:** os testes de IA usam apenas contas de teste e conteúdo sintético; nenhuma conversa ou receita real é enviada ao Gemini.
 
 ### Fase 2 — Carga do schema e dos dados reais no projeto remoto (exige autorização explícita)
+
+> **Rev. 3.1:** o procedimento detalhado e vigente está em §0.4 (S1–S9). Os itens abaixo continuam válidos onde não conflitam: o schema vai via MCP, a carga de dados via Windows pelo Session Pooler, e a auditoria CDC da homologação e o snapshot T0 ficam para o corte.
 
 1. **Ensaio local completo**, obrigatório antes do remoto: schema pelas 65 migrations, guard, CDC, wipe, carga de dados, validação, wipe de novo, recarga. Os resultados precisam ser idênticos.
 2. **Schema remoto (daqui, via MCP, sem PII)**
    - Aplicar as 65 migrations em ordem, cada uma numa transação com `execute_sql`, e registrar `version`/`name`/`statements` em `supabase_migrations.schema_migrations` com as **versões originais**.
    - Não usar `apply_migration`, que gera uma versão nova.
    - As migrations criam vector/pg_trgm em `public` (como em produção) e pg_cron/pg_net.
-3. **Guarda e auditoria:** aplicar `15_homolog_guard.sql` e `audit_cdc.sql`. O usuário ativa o hook (H2); eu testo que um login fora da allowlist recebe 403.
+3. **Guarda:** aplicar `15_homolog_guard.sql`. O usuário ativa o hook (H2); eu testo que um login fora da allowlist recebe 403.
 4. **Carga dos dados (computador do usuário)** com `scripts/migration/20_load_data.sh`.
    - Ele lê a conexão de variável de ambiente ou de `~/.pgpass`, nunca de argumentos, e aborta se o host não contiver `pbmaoogulctyeclskstq`.
    - Passos:
@@ -336,7 +616,7 @@ Os secrets são cadastrados **pelo usuário no dashboard**, nunca pelo chat.
 
 **Aceite:** manifests idênticos (path, tamanho, sha256) por bucket; RLS por bucket testada com contas de teste; URL pública de `blog-images` funcionando.
 
-### Fase 4 — Edge Functions (exige o gate G-IA e autorização)
+### Fase 4 — Edge Functions (exige autorização)
 
 - **`_shared/ai.ts`:** URL do Gemini (compatível com OpenAI) e mapeamento de modelos `google/gemini-2.5-pro` → `gemini-2.5-pro` e `google/gemini-2.5-flash` → `gemini-2.5-flash`.
   - Prompts, RAG (`ILIKE`), `max_tokens`, SSE e persistência não mudam.
@@ -390,7 +670,7 @@ Os secrets são cadastrados **pelo usuário no dashboard**, nunca pelo chat.
 
 ### Fase 7 — Bateria completa na homologação
 
-Todos os itens do §5, mais o relatório de isolamento (H6). O rollback (§4) é ensaiado no **ambiente local**.
+Todos os itens do §5, mais o checklist de isolamento I1–I8 (§0.5). O rollback (§4) é ensaiado no **ambiente local**.
 
 ### Fase 8 — Corte (janela de manutenção; exige autorização)
 
@@ -399,7 +679,7 @@ Todos os itens do §5, mais o relatório de isolamento (H6). O rollback (§4) é
    - integrar `main` ao branch de migração e revisar.
 2. **Congelamento** do app antigo (aviso de manutenção) e **export novo** do Lovable, entregue ao container (baseline) e ao computador do usuário (carga).
 3. **Eliminação dos dados de teste e sincronização com o Lovable:**
-   1. gerar o relatório final de isolamento H6 e depois desativar o CDC de homologação;
+   1. repetir o checklist de isolamento I1–I8 (§0.5) e registrar o resultado;
    2. executar `20_load_data.sh` no modo final: o wipe remove **todos** os registros de `public` e todos os usuários, inclusive as contas e os dados de teste, e recarrega exatamente o export novo;
    3. limpar `auth.audit_log_entries`, `cron.job_run_details` e `net._http_response` gerados na homologação;
    4. executar o Storage em modo espelho contra o Lovable (remove os uploads de teste e envia o delta);
@@ -468,7 +748,7 @@ Todos os itens do §5, mais o relatório de isolamento (H6). O rollback (§4) é
 | Stripe | Checkout por plano (teste); assinatura do webhook; duplicado ignorado; `payments` gravado com os enums corretos; portal; cancelar, reverter e finalizar; sync |
 | Storage | Manifests idênticos; RLS entre usuários; blog e anexos |
 | Frontend | Deep links; Realtime de `app_settings` **e** `plan_settings`; CSP sem erros; desempenho comparável |
-| Isolamento (homologação) | Zero e-mails a não-membros; zero chamadas live; cron inativo; login fora da allowlist recebe 403; relatório H6 limpo |
+| Isolamento (homologação) | Zero e-mails a não-membros; zero chamadas live; cron inativo; login fora da allowlist recebe 403; checklist I1–I8 aprovado |
 | Segurança | `dist/` sem segredos; Git sem backups, manifests ou PII; secrets esperados; função temporária removida; `homolog_guard` removido no corte |
 
 ## 6. Segurança
@@ -494,27 +774,36 @@ Todos os itens do §5, mais o relatório de isolamento (H6). O rollback (§4) é
   - reconciliação com `rk_` somente leitura;
   - verificação pós-troca de que nenhum ID de teste restou no banco.
 
-### 6.2 Gemini (inalterado da Rev. 2)
+### 6.2 Gemini (ver §0.6, que prevalece)
 
 - Somente o nível pago, sem File API, cache, grounding ou `store`.
 - Minimização: prompts sem nome, CPF/CRM ou e-mail; logs sem conteúdo.
 - Atualizar a página de Privacidade.
-- **Gate G-IA:** os termos da Gemini API proíbem "clinical practice / medical advice". É necessária análise jurídica (LGPD, art. 11 e art. 33) e, se o uso for vetado, adotar o Vertex AI (DPA e ZDR), com impacto restrito a `_shared/ai.ts`.
+- **G-IA:** resolvido por decisão do titular (uso científico, não clínico; §0.6). O Vertex AI **não** é alternativa para a cláusula médica, pois tem restrição equivalente (§20(e) dos Service Specific Terms). Ele só seria considerado por exigência de ZDR, DPA ou residência de dados.
 
 ## 7. Arquivos
 
 | Tipo | Arquivos |
 |---|---|
-| **Fase 1** | `supabase/migrations/2025101307445…_recovered_from_backup.sql` (×5), edição de `20251015003450_*`, `20251015154104_*` e `20251030024109_*`, `supabase/MIGRATIONS_RECONCILIATION.md`, `.gitignore`, `docs/MIGRATION_PLAN.md` |
-| **Fases seguintes** | `scripts/migration/{15_homolog_guard.sql, audit_cdc.sql, 20_load_data.sh, validate_counts.sql, 30_rewrite_urls.sql, 40_copy_storage.ts, 50_cron.sql, 60_stripe_reconcile.ts, 70_backport_delta.sql, 71_pk_diff.sql}`, `supabase/functions/_shared/{ai.ts, env.ts}`, `src/pages/auth/ResetPassword.tsx`, `netlify.toml`, `.env.example`, migrations aditivas da Fase 4A; alterações pontuais em `GoogleAuthButton.tsx`, `App.tsx` (rota), `vite.config.ts`, `package.json`, `index.html`, `config.toml` e nas functions citadas |
+| **Fase 1** | `supabase/migrations/2025101307445…_recovered_from_backup.sql` (×5), edição de `20251015003450_*`, `20251015154104_*` e `20251030024109_*`, `supabase/migrations/README.md`, `.gitignore`, `docs/MIGRATION_PLAN.md` |
+| **Fases seguintes** | `scripts/migration/{15_homolog_guard.sql, 20_load_data.ps1, 20_load_data.sh, 21_wipe.sql, 22_post_load.sql, schema_fingerprint.sql, isolation_checks.sql, validate_counts.sql, audit_cdc.sql (só para o rollback pós-corte), 30_rewrite_urls.sql, 40_copy_storage.ts, 50_cron.sql, 60_stripe_reconcile.ts, 70_backport_delta.sql, 71_pk_diff.sql}`, `supabase/functions/_shared/{ai.ts, env.ts}`, `src/pages/auth/ResetPassword.tsx`, `netlify.toml`, `.env.example`, migrations aditivas da Fase 4A; alterações pontuais em `GoogleAuthButton.tsx`, `App.tsx` (rota), `vite.config.ts`, `package.json`, `index.html`, `config.toml` e nas functions citadas |
 | **Removidos** | `src/integrations/lovable/`, `bun.lock*`, `.env` do índice |
 
 A abordagem de baseline/`migrations_legacy` da Rev. 2 foi **descartada**: com as 5 migrations recuperadas e as 2 correções, a cadeia original é reproduzível, o que evita refatoração.
 
-## 8. Verificação desta etapa (Fase 1)
+## 8. Verificação desta etapa (preparação da Fase 2, Rev. 3.1)
 
-1. Os 5 arquivos recuperados batem com o sha256 da cópia em `/root/nura-phase0/out` (exceto o cabeçalho); `grep` sem `@`, sem `eyJ` e sem UUIDs de usuário.
-2. Replay local 65/65 e diff de schema vazio.
-3. Inventário remoto obtido só com chamadas MCP de leitura (`list_*`, `get_*` e `execute_sql` com `SELECT` em `information_schema`); nenhuma escrita remota.
-4. `git show --stat` contém apenas os arquivos da linha "Fase 1" do §7; `git status` limpo; push no branch `claude/dazzling-hopper-jjq0aq`.
-5. Relatório final com as instruções M1–M11, passo a passo. **Parar**: a Fase 2 depende de autorização explícita.
+1. **S2:** `rls_auto_enable` sem `EXECUTE` para `PUBLIC`, `anon`, `authenticated` e `service_role`; sonda em transação revertida com `relrowsecurity = true`; os 2 avisos de segurança sumiram.
+2. **S3:** 65 versões registradas no remoto; impressão digital do schema remoto igual à da stack local.
+3. **S4/S5:** checklist I1–I8 (§0.5) aprovado, com login 200/403 das sondas e `disable_signup = true`.
+4. **S6:**
+   - ensaio local com contagens e checksums iguais à baseline do arquivo;
+   - zero órfãos de FK;
+   - segunda recarga idêntica;
+   - prova REST anônima com dados reais em agregados.
+5. **S7/S8:**
+   - kit enviado com `SHA256SUMS`;
+   - commit só de scripts (sem dados) e da documentação;
+   - `git status` limpo;
+   - nenhum dado real no remoto.
+6. **Parar** antes de S9, que exige autorização explícita.
