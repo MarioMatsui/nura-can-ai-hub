@@ -1,8 +1,8 @@
--- Impressão digital determinística do schema da aplicação (sem dados).
--- Uso: executar a mesma consulta na stack local de referência e no projeto remoto
--- e comparar as linhas (classe, quantidade, md5). Qualquer diferença bloqueia a carga.
--- Objetos de extensões (vector, pg_trgm, etc.) são excluídos via pg_depend (deptype 'e').
--- Versões de extensões são omitidas (podem diferir entre imagem local e plataforma).
+-- Impressao digital deterministica do schema da aplicacao (sem dados).
+-- Uso: executar a mesma consulta na stack local de referencia e no projeto remoto
+-- e comparar as linhas (classe, quantidade, md5). Qualquer diferenca bloqueia a carga.
+-- Objetos de extensoes (vector, pg_trgm, etc.) sao excluidos via pg_depend (deptype 'e').
+-- Versoes de extensoes sao omitidas (podem diferir entre imagem local e plataforma).
 WITH
 ext_objs AS (
   SELECT objid FROM pg_depend WHERE deptype = 'e'
@@ -25,13 +25,13 @@ items(cls, item) AS (
   SELECT 'constraints', format('%s|%s|%s', conrelid::regclass, conname, pg_get_constraintdef(oid))
   FROM pg_constraint WHERE connamespace = 'public'::regnamespace AND conrelid <> 0
   UNION ALL
-  -- Índices
+  -- Indices
   SELECT 'indexes', indexdef FROM pg_indexes WHERE schemaname = 'public'
   UNION ALL
-  -- Funções da aplicação (definição completa)
+  -- Funcoes da aplicacao (definicao completa)
   SELECT 'functions', pg_get_functiondef(oid) FROM app_funcs
   UNION ALL
-  -- Grants de funções da aplicação
+  -- Grants de funcoes da aplicacao
   SELECT 'function_acl', format('%s(%s)|%s', proname, args, coalesce((SELECT proacl::text FROM pg_proc WHERE oid = app_funcs.oid), 'default'))
   FROM app_funcs
   UNION ALL
@@ -64,7 +64,7 @@ items(cls, item) AS (
   FROM pg_type t JOIN pg_enum e ON e.enumtypid = t.oid
   WHERE t.typnamespace = 'public'::regnamespace
   UNION ALL
-  -- Views e sequências
+  -- Views e sequencias
   SELECT 'views', format('%s|%s', viewname, definition) FROM pg_views WHERE schemaname = 'public'
   UNION ALL
   SELECT 'sequences', format('%s|%s|%s|%s', sequencename, data_type, increment_by, cycle)
@@ -75,11 +75,11 @@ items(cls, item) AS (
          coalesce(allowed_mime_types::text, ''))
   FROM storage.buckets
   UNION ALL
-  -- Publicação Realtime
+  -- Publicacao Realtime
   SELECT 'publication', format('%s.%s', schemaname, tablename)
   FROM pg_publication_tables WHERE pubname = 'supabase_realtime'
   UNION ALL
-  -- Extensões (nome e schema, sem versão)
+  -- Extensoes (nome e schema, sem versao)
   SELECT 'extensions', format('%s|%s', e.extname, n.nspname)
   FROM pg_extension e JOIN pg_namespace n ON n.oid = e.extnamespace
   UNION ALL

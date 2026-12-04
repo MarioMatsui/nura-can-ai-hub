@@ -1,14 +1,16 @@
--- 22_post_load.sql — verificação e finalização, na MESMA transação da carga (ver 21_wipe.sql).
+-- 22_post_load.sql - verificacao e finalizacao, na MESMA transacao da carga (ver 21_wipe.sql).
 --
--- 1. Volta session_replication_role para origin.
--- 2. Verifica TODAS as foreign keys cujas tabelas filhas estão em public ou auth: como a carga
---    rodou em modo replica (sem checagem de FK), um único órfão aborta a transação inteira e
---    nada é gravado. Semântica MATCH SIMPLE: linhas com alguma coluna da FK nula são ignoradas,
---    como no próprio Postgres.
--- 3. ANALYZE das tabelas de public (estatísticas do planejador).
+-- 1. Volta session_replication_role para origin e client_min_messages para notice.
+-- 2. Verifica TODAS as foreign keys cujas tabelas filhas estao em public ou auth: como a carga
+--    rodou em modo replica (sem checagem de FK), um unico orfao aborta a transacao inteira e
+--    nada e gravado. Semantica MATCH SIMPLE: linhas com alguma coluna da FK nula sao ignoradas,
+--    como no proprio Postgres.
+-- 3. ANALYZE das tabelas de public (estatisticas do planejador).
 -- 4. Imprime somente contagens por tabela (nenhum dado pessoal).
 
 SET LOCAL session_replication_role = origin;
+-- O data.sql gerado pelo pg_restore faz SET client_min_messages = warning; restaura os avisos.
+SET LOCAL client_min_messages = notice;
 
 DO $fk$
 DECLARE
@@ -40,14 +42,14 @@ BEGIN
     EXECUTE v_sql INTO v_orph;
     v_checked := v_checked + 1;
     IF v_orph > 0 THEN
-      v_bad := v_bad || format('%s (%s → %s): %s órfão(s); ', r.conname, r.child, r.parent, v_orph);
+      v_bad := v_bad || format('%s (%s -> %s): %s orfao(s); ', r.conname, r.child, r.parent, v_orph);
     END IF;
   END LOOP;
 
   IF v_bad <> '' THEN
-    RAISE EXCEPTION 'ABORTADO: violação de foreign key após a carga: %', v_bad;
+    RAISE EXCEPTION 'ABORTADO: violacao de foreign key apos a carga: %', v_bad;
   END IF;
-  RAISE NOTICE 'Foreign keys verificadas: % constraints, zero órfãos', v_checked;
+  RAISE NOTICE 'Foreign keys verificadas: % constraints, zero orfaos', v_checked;
 END
 $fk$;
 
@@ -65,7 +67,7 @@ BEGIN
 END
 $an$;
 
--- Contagens (somente números)
+-- Contagens (somente numeros)
 SELECT format('%I.%I', n.nspname, c.relname) AS tabela,
        (xpath('/row/n/text()',
               query_to_xml(format('SELECT count(*) AS n FROM %I.%I', n.nspname, c.relname), false, true, '')

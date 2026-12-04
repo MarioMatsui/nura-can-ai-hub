@@ -1,25 +1,25 @@
--- 21_wipe.sql — limpeza do destino antes da carga de dados (homologação e corte).
+-- 21_wipe.sql - limpeza do destino antes da carga de dados (homologacao e corte).
 --
--- Executado SEMPRE dentro da mesma transação única da carga:
+-- Executado SEMPRE dentro da mesma transacao unica da carga:
 --   psql -X -1 -v ON_ERROR_STOP=1 -f 21_wipe.sql -f data.sql -f 22_post_load.sql
--- Qualquer erro (inclusive nas verificações abaixo) desfaz tudo: o banco volta ao estado anterior.
+-- Qualquer erro (inclusive nas verificacoes abaixo) desfaz tudo: o banco volta ao estado anterior.
 --
--- 1. Verificações de segurança (abortam sem alterar nada):
---    - schema homolog_guard presente (destino é o projeto preparado para a homologação);
---    - 65 migrations registradas, última = 20260516000001;
---    - impressão digital do schema igual à da stack local de referência (743c2c56…).
---      O bloco WITH abaixo é cópia literal das linhas 6–88 de schema_fingerprint.sql.
+-- 1. Verificacoes de seguranca (abortam sem alterar nada):
+--    - schema homolog_guard presente (destino e o projeto preparado para a homologacao);
+--    - 65 migrations registradas, ultima = 20260516000001;
+--    - impressao digital do schema igual a da stack local de referencia (743c2c56...).
+--      O bloco WITH abaixo e copia literal das linhas 6-88 de schema_fingerprint.sql.
 --      Se o schema mudar (ex.: migrations aditivas da Fase 4A), recalcule o valor esperado.
 -- 2. TRUNCATE de todas as tabelas de public e DELETE FROM auth.users (cascata para identities,
 --    sessions, mfa_factors etc.), ainda com session_replication_role = origin para que as
 --    cascatas de FK funcionem.
--- 3. SET LOCAL session_replication_role = replica: a carga não dispara triggers de usuário
---    (handle_new_user, updated_at, auditoria, bloqueios) nem checagens de FK. As FKs são
+-- 3. SET LOCAL session_replication_role = replica: a carga nao dispara triggers de usuario
+--    (handle_new_user, updated_at, auditoria, bloqueios) nem checagens de FK. As FKs sao
 --    verificadas integralmente depois, em 22_post_load.sql.
---    O Supabase permite este parâmetro ao papel postgres (supautils.privileged_role_allowed_configs).
+--    O Supabase permite este parametro ao papel postgres (supautils.privileged_role_allowed_configs).
 
--- 0. Exige transação explícita (psql -1). Fora de um bloco de transação, SET LOCAL não tem efeito
---    e a verificação seguinte aborta ANTES de qualquer alteração.
+-- 0. Exige transacao explicita (psql -1). Fora de um bloco de transacao, SET LOCAL nao tem efeito
+--    e a verificacao seguinte aborta ANTES de qualquer alteracao.
 SET LOCAL nura_migration.in_tx = 'on';
 DO $tx$
 BEGIN
@@ -36,15 +36,15 @@ DECLARE
   v_fp    text;
 BEGIN
   IF to_regnamespace('homolog_guard') IS NULL THEN
-    RAISE EXCEPTION 'ABORTADO: schema homolog_guard ausente; o destino não é o projeto de homologação preparado';
+    RAISE EXCEPTION 'ABORTADO: schema homolog_guard ausente; o destino nao e o projeto de homologacao preparado';
   END IF;
 
   SELECT count(*), max(version) INTO v_count, v_last FROM supabase_migrations.schema_migrations;
   IF v_count <> 65 OR v_last <> '20260516000001' THEN
-    RAISE EXCEPTION 'ABORTADO: migrations registradas = % (última %), esperado 65 (20260516000001)', v_count, v_last;
+    RAISE EXCEPTION 'ABORTADO: migrations registradas = % (ultima %), esperado 65 (20260516000001)', v_count, v_last;
   END IF;
 
-  -- Início da cópia literal de schema_fingerprint.sql (linhas 6–88)
+  -- Inicio da copia literal de schema_fingerprint.sql (linhas 6-88)
   WITH
   ext_objs AS (
     SELECT objid FROM pg_depend WHERE deptype = 'e'
@@ -67,13 +67,13 @@ BEGIN
     SELECT 'constraints', format('%s|%s|%s', conrelid::regclass, conname, pg_get_constraintdef(oid))
     FROM pg_constraint WHERE connamespace = 'public'::regnamespace AND conrelid <> 0
     UNION ALL
-    -- Índices
+    -- Indices
     SELECT 'indexes', indexdef FROM pg_indexes WHERE schemaname = 'public'
     UNION ALL
-    -- Funções da aplicação (definição completa)
+    -- Funcoes da aplicacao (definicao completa)
     SELECT 'functions', pg_get_functiondef(oid) FROM app_funcs
     UNION ALL
-    -- Grants de funções da aplicação
+    -- Grants de funcoes da aplicacao
     SELECT 'function_acl', format('%s(%s)|%s', proname, args, coalesce((SELECT proacl::text FROM pg_proc WHERE oid = app_funcs.oid), 'default'))
     FROM app_funcs
     UNION ALL
@@ -106,7 +106,7 @@ BEGIN
     FROM pg_type t JOIN pg_enum e ON e.enumtypid = t.oid
     WHERE t.typnamespace = 'public'::regnamespace
     UNION ALL
-    -- Views e sequências
+    -- Views e sequencias
     SELECT 'views', format('%s|%s', viewname, definition) FROM pg_views WHERE schemaname = 'public'
     UNION ALL
     SELECT 'sequences', format('%s|%s|%s|%s', sequencename, data_type, increment_by, cycle)
@@ -117,18 +117,18 @@ BEGIN
            coalesce(allowed_mime_types::text, ''))
     FROM storage.buckets
     UNION ALL
-    -- Publicação Realtime
+    -- Publicacao Realtime
     SELECT 'publication', format('%s.%s', schemaname, tablename)
     FROM pg_publication_tables WHERE pubname = 'supabase_realtime'
     UNION ALL
-    -- Extensões (nome e schema, sem versão)
+    -- Extensoes (nome e schema, sem versao)
     SELECT 'extensions', format('%s|%s', e.extname, n.nspname)
     FROM pg_extension e JOIN pg_namespace n ON n.oid = e.extnamespace
     UNION ALL
     -- Jobs de cron (devem ser zero)
     SELECT 'cron_jobs', format('%s|%s', jobname, active) FROM cron.job
   )
-  -- Fim da cópia
+  -- Fim da copia
   , per_class AS (
     SELECT cls, count(*) AS n, md5(string_agg(item, E'\n' ORDER BY item COLLATE "C")) AS h
     FROM items GROUP BY cls
@@ -138,10 +138,10 @@ BEGIN
   FROM per_class;
 
   IF v_fp IS DISTINCT FROM '743c2c566fd5a379d72f5b3a5ccedcfd' THEN
-    RAISE EXCEPTION 'ABORTADO: impressão digital do schema divergente (%); rode schema_fingerprint.sql e compare', v_fp;
+    RAISE EXCEPTION 'ABORTADO: impressao digital do schema divergente (%); rode schema_fingerprint.sql e compare', v_fp;
   END IF;
 
-  RAISE NOTICE 'Verificações OK: homolog_guard presente, 65 migrations, schema 743c2c56';
+  RAISE NOTICE 'Verificacoes OK: homolog_guard presente, 65 migrations, schema 743c2c56';
 END
 $guard$;
 
@@ -161,20 +161,24 @@ BEGIN
     RAISE EXCEPTION 'ABORTADO: esperado 30 tabelas em public, encontrado %', v_n;
   END IF;
 
+  -- O TRUNCATE recria os indices ivfflat vazios e o pgvector emite avisos informativos
+  -- ("ivfflat index created with little data"); sao omitidos para nao confundir a saida.
+  PERFORM set_config('client_min_messages', 'warning', true);
   EXECUTE 'TRUNCATE TABLE ' || v_list;
+  PERFORM set_config('client_min_messages', 'notice', true);
   RAISE NOTICE 'TRUNCATE de % tabelas de public', v_n;
 END
 $wipe$;
 
 DELETE FROM auth.users;
 
--- Carga sem triggers de usuário e sem checagem de FK (só nesta transação)
+-- Carga sem triggers de usuario e sem checagem de FK (so nesta transacao)
 SET LOCAL session_replication_role = replica;
 
 DO $check$
 BEGIN
   IF current_setting('session_replication_role') <> 'replica' THEN
-    RAISE EXCEPTION 'ABORTADO: session_replication_role não ficou em replica (execute com psql -1 / --single-transaction)';
+    RAISE EXCEPTION 'ABORTADO: session_replication_role nao ficou em replica (execute com psql -1 / --single-transaction)';
   END IF;
 END
 $check$;

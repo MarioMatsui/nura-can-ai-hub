@@ -291,6 +291,221 @@ Ainda dependem do backup (U1): o `restore.list` real, a comparação das colunas
 
 **Nenhum dado real foi enviado ao remoto. O Lovable não foi tocado.**
 
+### 0.7 Fase 2: validação, ensaio com o backup real e kit definitivo (após U1 e U2)
+
+**Situação (verificada somente com leitura, 2026-12-04 04:41 UTC)**
+- **U1:** o backup foi reanexado. sha256 `d5994a0f…478d7a` confere.
+  - Formato custom, **compressão zstd**, gerado pelo pg_dump 18.7, TOC com 1.257 entradas.
+  - `TABLE DATA`: 30 tabelas em `public`, 27 em `auth`, 10 em `storage`, 9 em `realtime`, 2 em `cron`, 1 em `vault`, 1 em `supabase_migrations`.
+  - Nenhum `SEQUENCE SET` em `public` (os 4 existentes são de auth, cron e realtime e ficam fora).
+  - **Colunas de `auth` compatíveis com o remoto:**
+    - `users`: 34 de 35; falta `confirmed_at`, que no destino é coluna **gerada** (`LEAST(email_confirmed_at, phone_confirmed_at)`);
+    - `identities`: 8 de 9; falta `email`, também **gerada** (`lower(identity_data->>'email')`);
+    - `mfa_factors`: 13 de 13, idênticas;
+    - nenhuma coluna do backup falta no destino.
+- **U2:** a tela enviada mostra o hook configurado com Postgres, `homolog_guard` e `access_token_hook`.
+  - `GET /auth/v1/settings` ainda mostra **`disable_signup=false`**. O cadastro público continua aberto: ou "Allow new users to sign up" não foi desligado, ou a alteração não foi salva.
+  - **Bloqueia a carga.** Se continuar `false` ao retomar, peço ao usuário só esse ajuste, em Authentication → Sign In / Providers → User Signups → "Allow new users to sign up" desligado → Save.
+  - A ativação do hook só pode ser comprovada pelo teste de login (V1).
+- **Autorizações novas do usuário:**
+  - corrigir `cleanup_old_webhooks()` na Fase 4A, preservando o uso legítimo;
+  - manter o Gemini API pago, verificando se as funcionalidades efetivas são compatíveis com a finalidade científica e com os requisitos de privacidade.
+
+**V. Validação integral da proteção da homologação**
+
+Escopo de escrita no remoto: somente as contas-sonda `@example.com`.
+
+- **V1. Autenticação.**
+  1. Criar as sondas via SQL, no mesmo padrão de `16_homolog_probe_user.sql`, com senha aleatória gerada no container: `nura-homolog-01@example.com`, permitida, e `nura-probe-blocked@example.com`, bloqueada.
+  2. `POST /auth/v1/token?grant_type=password` com a chave publishable: esperado 200 com token para a permitida e 403 "Ambiente de homologação restrito" para a bloqueada. Isso prova que o hook está ativo.
+  3. Testar o refresh token da conta permitida (200) e o `GET /auth/v1/user` com o token.
+  4. Somente depois de `disable_signup=true`: `POST /auth/v1/signup` com `nura-probe-signup@example.com`, esperado 422 (cadastro desativado). O teste não roda enquanto o cadastro estiver aberto, para não criar um usuário.
+- **V2. Acesso anônimo às APIs.**
+  - `GET /rest/v1/<tabela>?select=*&limit=1` nas 30 tabelas, com a chave publishable;
+  - `POST` anônimo em cada tabela que tenha policy de INSERT para `anon`/`public`, listada antes por consulta a `pg_policies`;
+  - `/graphql/v1` (esperado indisponível, porque `pg_graphql` não está instalado);
+  - `rpc` anônimo em `get_receituario_quota` e `consume_receituario_quota` (esperado: negado).
+  - `cleanup_old_webhooks` **não** é chamado no remoto, por ser escrita. A evidência é a ACL.
+- **V3. RLS.**
+  - Consulta: 30/30 tabelas com RLS e as policies de `anon`, `authenticated` e `public`, com o comando e a expressão;
+  - as mesmas requisições REST da V2 feitas com o token da conta permitida.
+- **V4. Permissões de funções.** Tabela com todas as funções de `public` e `homolog_guard`: `SECURITY DEFINER`, ACL e chamadores no código (grep em `src/` e `supabase/functions/`). As funções de trigger com `EXECUTE` para `anon` não podem ser chamadas fora de trigger; isso é demonstrado com uma chamada REST anônima, que deve dar erro.
+- **V5. Storage.**
+  - listagem anônima dos 6 buckets e lista de buckets (já vazias);
+  - upload anônimo para um bucket privado e para `blog-images`: esperado negado. Se algum for aceito, o objeto é removido na hora e isso é relatado como falha;
+  - as policies de `storage.objects` são listadas.
+- **V6. Outros.** `list_edge_functions` vazio; `cron.job`, `vault.secrets` e `net.http_request_queue` = 0; `get_advisors` (security), com os avisos herdados explicados.
+- **V7. Limpeza.**
+  - remover a sonda bloqueada;
+  - trocar a senha da permitida por um hash aleatório descartado;
+  - observação: o wipe da carga apaga todos os usuários. As contas de teste são recriadas após a S9.
+
+**E. Ensaio local completo com o backup real**
+
+Pasta de trabalho `/tmp/claude-0/s6r` com permissão `700`, fora do Git. Nada com dados pessoais sai do container.
+
+1. **`restore.list`:** `pg_restore -l` filtrado para as 33 entradas (30 `TABLE DATA public` + `auth users/identities/mfa_factors`). Conferir que são exatamente 33 linhas.
+2. **Baseline independente, no cliente:**
+   - `pg_restore -L restore.list -f data.sql`;
+   - um script Python calcula, por tabela, a contagem e o md5 das linhas COPY ordenadas.
+3. **Carga local com o kit real.** Cópia do `20_load_data.ps1` com só as 5 constantes de destino trocadas (verificado por `diff`), executada no `pwsh` dentro de um pty contra a stack local. Isso testa o `data.sql` real do pg_dump 18, inclusive as linhas `\restrict`.
+4. **Igualdade byte a byte.** Para cada tabela, `COPY (SELECT <colunas do backup> FROM t) TO STDOUT` no banco local, passado pelo mesmo cálculo Python, deve ser **idêntico** à baseline do passo 2.
+5. **`scripts/migration/validate_counts.sql` (novo, versionado):**
+   - por tabela: contagem e `md5(string_agg(md5(ROW(<colunas do backup>)::text), '' ORDER BY 1))`;
+   - fixa `TimeZone=UTC`, `DateStyle=ISO`, `extra_float_digits=1` e `bytea_output=hex`;
+   - mais: usuários com hash `$2a$` (esperado 14) e `homolog_guard.access_token_hook` aplicado a cada usuário real (esperado 403 para **todos**).
+   - O resultado local é o **valor esperado para o remoto na S9** (mesmo PG 17 e mesmo schema). Só agregados são guardados.
+6. **Segunda carga** (wipe + carga) com checksums idênticos.
+7. **Prova REST com dados reais na stack local:**
+   - anônimo nas 30 tabelas: só as tabelas públicas por design (policy `SELECT` para `anon`/`public` com `true`) retornam linhas;
+   - conta de teste local autenticada: zero linhas de outros usuários;
+   - Storage local: listagens vazias.
+8. **Encerramento:**
+   - wipe local dos dados reais (`TRUNCATE` + `DELETE` via `21_wipe.sql`, com commit);
+   - remover `data.sql` e a pasta de trabalho;
+   - manter só os agregados (contagens e md5) em scratch;
+   - o upload do backup é mantido até a S9 e apagado ao fim da Fase 2.
+
+**K. Kit definitivo para Windows**
+
+1. **Binários.** Baixar no container o zip "Windows x86-64" do PostgreSQL **17.12** da página oficial da EDB e conferir com o `.sha256` publicado (`postgresql-17.12-2-windows-x64-binaries.zip`). Depois inspecionar, sem executar:
+   - presença de `pgsql\bin\pg_restore.exe` e `psql.exe`;
+   - **suporte a zstd**: DLL `zstd`/`libzstd` presente e importada pelo `pg_restore.exe` (tabela de imports do PE);
+   - dependências de runtime (VC++), se o zip não as incluir.
+
+   Se o 17.12 não tiver zstd, verificar o zip 18.x da mesma página. Se nenhum tiver, **parar e relatar alternativas** antes de enviar o kit.
+2. **Pacote `nura-kit-fase2.zip`**, enviado via SendUserFile, **sem dados pessoais**:
+   - `20_load_data.ps1`, `21_wipe.sql`, `22_post_load.sql`, `restore.list` (só IDs e nomes de tabelas), `validate_counts.sql`, `SHA256SUMS` e `LEIA-ME.txt` (ASCII).
+   - O `restore.list` não é versionado.
+   - Os demais arquivos vão para `scripts/migration/`: commit e push no branch.
+3. **Instruções detalhadas ao usuário:**
+   - baixar e conferir o zip EDB (`Get-FileHash` contra o `.sha256` publicado);
+   - extrair em `C:\pgsql`;
+   - testar `C:\pgsql\bin\pg_restore.exe --version`;
+   - pasta `C:\nura-migracao` com o backup e o kit extraído;
+   - copiar o host do Session Pooler (dashboard → Connect → Session pooler);
+   - obter ou redefinir a senha do banco (Settings → Database);
+   - comando `powershell -ExecutionPolicy Bypass -File .\20_load_data.ps1 …`;
+   - o que esperar em cada uma das 8 etapas e o que fazer em cada mensagem de erro.
+   - Executar **somente após a autorização explícita da carga**.
+
+**G. Gemini: verificação de compatibilidade** (somente leitura, sem alterar código)
+- Relatório com evidências (arquivo:linha) das funcionalidades de IA efetivas: `chat-ai`, `generate-prescription`, `process-document`, `process-catalog-pdf` e outras que chamem o gateway. Elas são comparadas com:
+  - a finalidade declarada pelo titular (pesquisa, literatura e evidências; sem diagnóstico, aconselhamento ou decisão clínica);
+  - os termos do Gemini API pago;
+  - os requisitos de privacidade (nível pago; sem File API, cache, grounding ou `store`; prompts sem identificadores; logs sem conteúdo).
+- Pontos que pareçam divergir da finalidade (ex.: geração de "sugestão de receituário" com `patient_name`) são **relatados de forma factual**. A decisão é do titular. Nenhuma mudança de comportamento ou UX sem autorização.
+
+**Fase 4A (registro da autorização):** a migration aditiva inclui `REVOKE EXECUTE ON FUNCTION public.cleanup_old_webhooks() FROM PUBLIC, anon, authenticated;`.
+- Mantém `postgres` e `service_role`, os únicos contextos legítimos: nenhum código chama a função via RPC, só `types.ts` a declara.
+- Ao aplicar a Fase 4A, o valor esperado da impressão digital em `21_wipe.sql` é recalculado.
+
+**Estado da execução no momento em que o worker reiniciou de novo (2026-12-04, ~04:55 UTC)**
+- A stack local está de pé, depois de reiniciar o `dockerd` e o `supabase start`.
+- **V1 em andamento:** as 2 sondas já foram criadas no remoto: `nura-homolog-01@example.com` e `nura-probe-blocked@example.com`, com 2 users e 2 identities.
+  - Senhas aleatórias em `/tmp/claude-0/s5`, com pasta `700`.
+  - Só o hash bcrypt, calculado localmente, foi enviado ao remoto.
+  - Próximo passo: os testes de login 200/403 e o restante de V1–V7.
+- `disable_signup` continua `false` às 04:50 UTC. O ajuste será pedido ao usuário no relatório e o V1.4 só roda depois dele.
+
+**Resultados de V1–V5 (remoto, 2026-12-04 ~05:00 UTC)**
+
+*V1 Auth*
+- **Hook ATIVO:**
+  - conta permitida: 200 com token, refresh 200 e `/user` 200;
+  - bloqueada: **403** "Ambiente de homologação restrito";
+  - senha errada: 400.
+- `disable_signup` ainda está `false`, o que fica pendente com o usuário.
+
+*V2/V3 REST*
+- Anônimo e autenticado nas tabelas: só `app_settings` e `plan_settings` (1 linha cada, semeadas pelas migrations, `SELECT true` por design) retornam linhas.
+- O usuário de teste vê apenas o próprio `profile`.
+- `audit_logs` vazio para anônimo.
+
+*Achado novo, herdado da produção*
+- `public.webhook_events` tem as policies "Service can insert/update/delete webhook events" com `TO public` e expressão `true`. Somadas aos grants padrão (anon com INSERT/UPDATE/DELETE), permitem **escrita anônima** pela API.
+- A leitura é só de admin. A tabela é legado ("cannapag"), **não é usada por nenhum código** (só migrations) e tem 3 linhas no backup, com coluna `payer_email`.
+- O impacto real com dados será provado no ensaio local (E7), em transação revertida com `SET ROLE anon`.
+- **Correção proposta:** remover essas 3 policies, porque o `service_role` ignora o RLS. **Requer autorização** e muda a impressão digital do schema.
+
+*V4 Funções*
+- `get`/`consume`/`refund_receituario_quota` e `rls_auto_enable` para anônimo: 401 (permission denied).
+- `get_receituario_quota` de outro usuário, autenticado: 403 `access_denied`.
+- Funções de trigger e `upsert_user_plan` sem parâmetros: 404 (não expostas).
+- `has_role`: 200 com `false` (necessária às policies).
+- Hook em `homolog_guard`: 406 (schema não exposto).
+- GraphQL: "pg_graphql extension is not enabled".
+- `cleanup_old_webhooks`: só pela ACL (não chamado, porque é escrita).
+
+*V5 Storage*
+- Upload anônimo nos 6 buckets: negado por RLS.
+- Autenticado na pasta de outro usuário em `chat-attachments`, em `blog-images` e em `knowledge-documents`: negado.
+- Criação de bucket anônima: negada.
+- Upload autenticado na **própria** pasta de `prescription-files`: 200, como previsto pelas policies.
+- **Pendente de limpeza:** objeto `prescription-files/1369d827-39f2-402f-9f15-560faf20c7ec/homolog-probe.txt`. Removê-lo pela API (DELETE com o token do próprio usuário, permitido pela policy) e confirmar `storage.objects` = 0.
+
+**Atualização (~05:10 UTC)**
+- Objeto de teste do Storage **removido** pela API, pelo próprio dono (resposta 200 com o objeto apagado).
+- A chamada de limpeza V7 via MCP **expirou**: o servidor Supabase pediu confirmação ao usuário para o comando destrutivo e não houve resposta.
+  - A chamada continha: `DELETE` da sonda bloqueada, troca da senha da sonda permitida por um hash aleatório e `DELETE` das sessões dela.
+  - O estado é desconhecido; o mais provável é que não tenha sido executada.
+  - Ao retomar: **primeiro** uma consulta só de leitura (usuários, sessões, `storage.objects`); só depois reenviar a limpeza, e somente com o usuário presente para confirmar o pedido do conector.
+
+**Correção de achado (verificado no ensaio E7):** as 4 policies de `webhook_events` são **RESTRICTIVE** (migration `20260116034828`). Sem nenhuma policy PERMISSIVE, o RLS nega tudo a `anon` e `authenticated`.
+- Na API local com dados reais:
+  - INSERT anônimo → 401 por RLS;
+  - UPDATE/DELETE sem filtro → 400, "requires a WHERE clause" (`safeupdate`);
+  - com filtro → 204 sem afetar linhas;
+  - checksum inalterado.
+- **Não há vulnerabilidade em `webhook_events`.** O achado anterior estava errado: a consulta não olhou a coluna `permissive`.
+- Verificação geral: as únicas policies PERMISSIVE de escrita com expressão `true` são de `service_role`.
+
+**Resultados finais (2026-12-04 ~06:00 UTC)**
+- **V6:** `list_edge_functions` vazio. `cron.job`, `vault.secrets` e `net.http_request_queue` = 0 (verificado antes nesta fase).
+- **E, ensaio com o backup real, todos os critérios atendidos:**
+  - `restore.list` com 33 entradas.
+  - `data.sql` (28 MB) com só COPY, SET, `set_config` e `\restrict`.
+  - Carga pelo `20_load_data.ps1` real no `pwsh` (cópia com 4 constantes de destino trocadas) em **52 s**.
+  - Contagens iguais às da Fase 0.
+  - **47 FKs, zero órfãos.**
+  - **33/33 tabelas idênticas byte a byte** ao backup (`COPY TO` × arquivo).
+  - Colunas = COPY do backup em 33/33.
+  - `validate_counts.sql`: os 14 usuários têm hash `$2a$` e os **14 usuários reais seriam barrados pelo hook (403)**.
+  - 2ª, 3ª e 4ª cargas com **checksums idênticos**, inclusive em sessão com outro TimeZone/DateStyle.
+  - REST anônimo com dados reais: só `app_settings` (1) e `plan_settings` (5) visíveis. A conta de teste vê só o próprio perfil.
+  - Dados reais apagados da stack local; arquivos com dados pessoais removidos.
+- **Correções vindas do ensaio:**
+  1. O `data.sql` do `pg_restore` faz `SET client_min_messages = warning`, o que escondia o aviso das FKs. Agora `22_post_load.sql` restaura `notice`.
+  2. Avisos ivfflat do `TRUNCATE` foram silenciados.
+  3. **Falha real no Windows:** com `client_encoding` WIN1252 (padrão de consoles pt-BR), o UTF-8 dos arquivos SQL causava erro 0x8d **antes de qualquer alteração**. Correção: `PGCLIENTENCODING=UTF8` no script, e `21_wipe.sql`, `22_post_load.sql` e `schema_fingerprint.sql` em ASCII puro (impressão digital inalterada). Retestado com WIN1252, WIN866, SQL_ASCII e UTF8.
+  4. Dica de VC++ runtime no erro de versão.
+- **K, kit:**
+  - Zip EDB 17.12 conferido pelo `.sha256` oficial (`520c8c6f…df91`).
+  - O `pg_restore.exe` **importa `libzstd.dll`** (presente no `bin`), portanto lê o backup zstd.
+  - Também depende de `VCRUNTIME140.dll`, **que não vem no `bin`**. Caso falte: instalador oficial `https://aka.ms/vs/17/release/vc_redist.x64.exe`, que redireciona para `download.visualstudio.microsoft.com`.
+  - Kit `nura-kit-fase2.zip` (sha256 `753f3a37…5543`) **testado ponta a ponta** com os arquivos finais.
+- **G, Gemini:** os termos atuais (aistudio.google.com/docs/terms, vigentes desde 23/03/2026, seção "Use Restrictions") dizem: *"You may not use the Services in clinical practice, to provide medical advice, or in any manner that is overseen by or requires clearance or approval from a medical device regulatory agency."*
+  - **`chat-ai`:** informação científica e educacional; "Nunca ofereça aconselhamento direto a pacientes" (`:386`, `:421`). Compatível com a finalidade declarada.
+  - **`generate-prescription`:**
+    - extrai de **prontuários** nome do paciente, idade, diagnósticos, medicações e alergias (`:405-423`);
+    - gera uma "SUGESTÃO DE RECEITUÁRIO" como "apoio à decisão clínica" (`:694`), com "Análise clínica completa do prontuário" (`:698`) e produtos com posologia (`:717`).
+    - É a funcionalidade com **maior risco de enquadramento como "clinical practice"**. A decisão é do titular; não altero o código.
+  - **Privacidade:** não usa File API, cache, grounding, `store` nem tools. Envia arquivos inline (base64/URL assinada) e PDFs inline. `chat-ai:791` registra no log os primeiros 100 caracteres da mensagem do usuário (a corrigir na Fase 4A, item "logs").
+  - Termos pagos: sem uso para melhorar produtos, mas com logging "for a limited period of time" para abuso. Termos não pagos: revisão humana, e "Do not submit sensitive, confidential, or personal information". Idade mínima de 18 anos.
+- **Pendente com o usuário:**
+  1. Desligar "Allow new users to sign up" (`disable_signup` ainda `false`).
+  2. Confirmar no conector a limpeza V7 (sonda bloqueada e senha da sonda permitida). Se a carga ocorrer antes, o wipe já remove todas as contas.
+
+**Próximos passos ao retomar**
+1. Conferir o estado (leitura) e concluir a V7.
+2. V6 (outros) e V7 (limpeza das sondas).
+3. E (ensaio local com o backup real, incluindo a prova de escrita anônima em `webhook_events`).
+4. K (kit).
+5. G (relatório Gemini).
+6. Relatório final.
+
+**Parada:** depois de V, E, K e G, entregar o relatório e as instruções. A **S9 (carga remota) só com autorização explícita**.
+
 ### 0.5 Checklist de isolamento — tudo verificado antes da carga (S5)
 
 | # | Controle | Como é garantido | Como é verificado (por mim) |

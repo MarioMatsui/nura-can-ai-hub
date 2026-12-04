@@ -53,7 +53,10 @@ function Get-Sha256([string]$path) {
 
 function Get-PgVersion([string]$exe) {
   $out = & $exe --version 2>&1 | Out-String
-  if ($LASTEXITCODE -ne 0) { Fail "nao foi possivel executar $exe" }
+  if ($LASTEXITCODE -ne 0) {
+    Fail ("nao foi possivel executar $exe (codigo $LASTEXITCODE). Se o Windows indicar VCRUNTIME140.dll ausente, " +
+          "instale o Microsoft Visual C++ Redistributable x64: https://aka.ms/vs/17/release/vc_redist.x64.exe")
+  }
   if ($out -notmatch '\(PostgreSQL\)\s+(\d+)\.(\d+)') { Fail "versao nao reconhecida: $out" }
   return [version]("{0}.{1}" -f $Matches[1], $Matches[2])
 }
@@ -156,6 +159,7 @@ try {
   $env:PGSSLMODE = 'require'
   $env:PGCONNECT_TIMEOUT = '20'
   $env:PGAPPNAME = 'nura-migration-load'
+  $env:PGCLIENTENCODING = 'UTF8'
   $pre = & $Psql -X -A -t -P pager=off -v ON_ERROR_STOP=1 -c "SELECT format('usuario=%s migrations=%s homolog_guard=%s auth.users=%s profiles=%s', current_user, (SELECT count(*) FROM supabase_migrations.schema_migrations), to_regnamespace('homolog_guard') IS NOT NULL, (SELECT count(*) FROM auth.users), (SELECT count(*) FROM public.profiles))"
   if ($LASTEXITCODE -ne 0) { Fail 'nao foi possivel conectar (confira senha e host). Nada foi alterado.' }
   Write-Host "  Destino atual: $pre"
@@ -175,7 +179,7 @@ try {
 }
 finally {
   if ($Bstr -ne [IntPtr]::Zero) { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($Bstr) }
-  foreach ($v in @('PGPASSWORD', 'PGHOST', 'PGPORT', 'PGDATABASE', 'PGUSER', 'PGSSLMODE', 'PGCONNECT_TIMEOUT', 'PGAPPNAME')) {
+  foreach ($v in @('PGPASSWORD', 'PGHOST', 'PGPORT', 'PGDATABASE', 'PGUSER', 'PGSSLMODE', 'PGCONNECT_TIMEOUT', 'PGAPPNAME', 'PGCLIENTENCODING')) {
     Remove-Item -LiteralPath ("Env:" + $v) -ErrorAction SilentlyContinue
   }
   if ($TempDir -and (Test-Path -LiteralPath $TempDir)) { Remove-Item -LiteralPath $TempDir -Recurse -Force }
