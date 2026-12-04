@@ -1,642 +1,520 @@
-# Plano de migração — nura-can-ai-hub: Lovable Cloud → Netlify + Supabase próprio
+# Plano de migração — nura-can-ai-hub: Lovable Cloud → Netlify + Supabase próprio (Revisão 3)
 
 ## Contexto
 
-A aplicação (React 18 + Vite 5 + 18 Edge Functions + Postgres/Auth/Storage) roda hoje no Lovable Cloud, projeto Supabase gerenciado `dikgmythsvmdbdpjdjmc`. O objetivo é operar 100% fora do Lovable, preservando dados, contas (inclusive hashes de senha), assinaturas Stripe, arquivos, regras de negócio, UX/UI e desempenho.
+A aplicação (React 18 + Vite 5 + 18 Edge Functions + Postgres/Auth/Storage) roda hoje no Lovable Cloud, projeto Supabase gerenciado `dikgmythsvmdbdpjdjmc`. O objetivo é operar 100% fora do Lovable, preservando dados, contas (com hashes de senha), assinaturas Stripe, arquivos, regras de negócio, UX/UI e desempenho.
 
-**Status:**
-- **Revisão 1** foi aprovada e publicada em `docs/MIGRATION_PLAN.md` (commit no branch `claude/dazzling-hopper-jjq0aq`).
-- **Revisão 2** (este arquivo) incorpora os 6 ajustes pedidos pelo usuário e dois achados novos. O usuário autorizou **somente a Fase 0**. Cada fase posterior exige uma nova autorização explícita.
+**Histórico**
+- **Revisão 1:** aprovada.
+- **Revisão 2:** aprovada, com os ajustes A1–A6. A Fase 0 foi executada e aprovada.
+- **Revisão 3 (este documento):** incorpora as decisões do usuário após a Fase 0.
+  - Usar **um único projeto Supabase**, o já existente **"NuraCan AI"** (`pbmaoogulctyeclskstq`, sa-east-1, Postgres 17.12, plano Pro, vazio). Ele serve primeiro como **homologação** e depois se torna a **produção definitiva**. Não será criado um segundo projeto.
+  - A homologação usa os **dados reais** do backup, com isolamento rígido:
+    - contas exclusivas de homologação;
+    - e-mails reais bloqueados;
+    - operações financeiras live bloqueadas;
+    - tarefas agendadas desligadas;
+    - acesso restrito.
+  - Antes do corte: sincronização e reconciliação com o Lovable e eliminação dos registros de teste.
+  - Testes destrutivos rodam em ambientes **locais descartáveis**: Supabase CLI + Docker; se o Docker não funcionar, PostgreSQL 17 local como na Fase 0.
+- A produção atual continua no Lovable durante todo o processo.
+- **Cada fase exige autorização explícita.** A carga remota do banco (schema e dados) só acontece com autorização específica.
 
-**Ações desta etapa, após a aprovação:**
-1. Atualizar `docs/MIGRATION_PLAN.md` com a Revisão 2 (somente o plano, sem dados) e fazer commit e push.
-2. Executar a Fase 0 conforme o runbook do §3 → Fase 0.
-3. Parar e reportar.
+**Restrições permanentes:**
+- não alterar a produção atual, o Lovable, o Stripe live, os webhooks ativos, o domínio nem o DNS;
+- não tocar nos outros projetos da organização (EduCan App, Gestor de Chat/CRM, Plataforma teste, Canfy);
+- nunca versionar backup, PII, hashes, manifests, relatórios sensíveis ou segredos, porque o repositório é **público**;
+- sem refatorações desnecessárias e sem mudanças de UX/UI;
+- **não fazer merge em `main` antes do corte**, porque o Lovable sincroniza `main` e pode aplicar migrations na produção.
 
-### Revisão 2 — ajustes incorporados
+### Decisões do usuário incorporadas nesta revisão
 
-| # | Pedido do usuário | Onde está no plano |
+| # | Decisão | Onde |
 |---|---|---|
-| A1 | Corrigir os 4 problemas pré-existentes antes da produção, preservando regras de negócio e UX/UI | Nova **Fase 4A** |
-| A2 | Revisar o Storage seguindo a documentação oficial e priorizando a API | Fases 2 e 3 reescritas (`storage.*` nunca é restaurado nem editado via SQL) |
-| A3 | Não presumir as 60 migrations; reconciliar com o backup e o GitHub; garantir schema reproduzível | Fase 0 (passos 7–8) e nova **Fase 2B** |
-| A4 | Isolamento total do Stripe entre teste e produção | **Fase 6** reescrita e nova seção §6.1 |
-| A5 | Privacidade, retenção e dados sensíveis no Gemini | Nova seção §6.2 e gate **G-IA** antes da Fase 4 |
-| A6 | Rollback cobrindo inserções, atualizações e exclusões, sem depender de timestamps | §4 reescrito |
-
-### Achados novos desta revisão (evidência)
-
-**N1 — A deduplicação de webhooks do Stripe não funciona em produção.**
-- `stripe-webhook/index.ts:82-104` consulta `.eq('event_id', …)` e insere `{ event_id, event_type, provider, processed_at }`.
-- A tabela `processed_webhooks` tem a coluna `webhook_id` (NOT NULL UNIQUE) e não tem `event_id` nem `provider`. Isso consta em `20251015214949_*.sql:38-40` e em `src/integrations/supabase/types.ts` (Row: `created_at`, `event_type`, `id`, `processed_at`, `webhook_id`).
-- O código não verifica o `error` nessas chamadas. Logo, a consulta falha em silêncio (nenhum evento é reconhecido como duplicado) e o insert também falha em silêncio (nada é registrado).
-- A Fase 0 confirma isso pelo número de linhas de `processed_webhooks` no backup. A correção fica na Fase 4A.
-
-**N2 — Termos da Gemini API restringem o uso médico.**
-- Os [termos adicionais da Gemini API](https://ai.google.dev/gemini-api/terms) (vigentes desde 23/03/2026) dizem: *"You may not use the Services in clinical practice, to provide medical advice, or in any manner that is overseen by or requires clearance or approval from a medical device regulatory agency."*
-- O NuraCan gera receituários e orientação para médicos e veterinários.
-- Isso cria um **gate jurídico (G-IA)** antes da Fase 4: análise jurídica dos termos e, se necessário, adoção do Vertex AI, que tem DPA e zero data retention garantido segundo a [página de ZDR](https://ai.google.dev/gemini-api/docs/zdr). Ver §6.2.
-- Não afeta a Fase 0.
-
-**Decisões confirmadas pelo usuário**
-
-| Tema | Decisão |
-|---|---|
-| IA | Google Gemini API direta (AI Studio), pelo endpoint compatível com OpenAI |
-| Storage | Função temporária no projeto Lovable, protegida por segredo e removida ao final |
-| Insumos já disponíveis | Backup `.backup` do Lovable e projeto Supabase novo e vazio |
-
-**Fontes oficiais consultadas**
-- [Lovable – exportação/backups](https://docs.lovable.dev/features/database-backups.md): a exportação é um arquivo pg_restore em formato custom, com schema, dados, usuários e hashes de senha. Ela **não inclui** Storage, código das functions, secrets, configuração dos provedores de login nem API keys.
-- [Lovable – Cloud](https://docs.lovable.dev/integrations/cloud.md) e [hospedagem externa](https://docs.lovable.dev/tips-tricks/external-deployment-hosting.md): não há migração em um passo. Auth, secrets e IA precisam ser reconfigurados.
-- [Lovable AI](https://docs.lovable.dev/features/ai.md): o gateway responde 429 (limite de taxa) e 402 (créditos esgotados) e recomenda substituí-lo por uma chave própria em uma Edge Function.
-- [Supabase – backup/restore](https://supabase.com/docs/guides/platform/migrating-within-supabase/backup-restore.md) e [migração de usuários de Auth](https://supabase.com/docs/guides/troubleshooting/migrating-auth-users-between-projects.md): os tokens antigos são invalidados quando a chave de assinatura muda; o Storage precisa ser migrado à parte; extensões, webhooks e configuração de Auth são refeitos manualmente.
-- [Supabase – secrets](https://supabase.com/docs/guides/functions/secrets) e [API keys](https://supabase.com/docs/guides/api/api-keys): as chaves `anon` e `service_role` serão descontinuadas no **início de 2027**, e já existem as chaves `sb_publishable_`/`sb_secret_`.
-- [Supabase – Google](https://supabase.com/docs/guides/auth/social-login/auth-google) e [redirect URLs](https://supabase.com/docs/guides/auth/redirect-urls).
-- [Netlify – Vite](https://docs.netlify.com/build/frameworks/framework-setup-guides/vite/), [rewrites para SPA](https://docs.netlify.com/routing/redirects/rewrites-proxies/) e [variáveis de ambiente](https://docs.netlify.com/environment-variables/overview/).
-- [Gemini – compatibilidade com OpenAI](https://ai.google.dev/gemini-api/docs/openai): URL base `https://generativelanguage.googleapis.com/v1beta/openai/`, com streaming e entrada de imagem. O suporte ainda está em beta.
+| D1 | Projeto único `pbmaoogulctyeclskstq` (homologação → produção) | Todo o plano; §6.1 reescrito |
+| D2 | Dados reais na homologação, com isolamento e acesso restrito | Novo §3.H |
+| D3 | Ambientes locais descartáveis para testes destrutivos | Fase 1 (E3) e §3.H |
+| D4 | Versionar as 5 migrations recuperadas (somente DDL, verificado) | Fase 1 (E1) |
+| D5 | Corrigir as 2 falhas de reprodutibilidade (e neutralizar o cron com URL antiga) | Fase 1 (E2) |
+| D6 | Fase 4A inclui: mapeamento de enums em `payments`, dedupe de webhooks, Realtime de `plan_settings` e cron | Fase 4A |
+| D7 | Preservar os 2 planos manuais vencidos exatamente como estão | §5 (aceite) |
+| D8 | Preservar documentos, chunks e arquivos; **não** alterar o processamento da base de conhecimento | Fases 2, 3 e 4 |
+| D9 | **Não** migrar o bucket `database_export_03_12_26` | Fase 3 |
+| D10 | Antes do corte: eliminar os dados de teste e fazer a restauração e reconciliação finais com o Lovable | Fase 8 |
 
 ---
 
-## 1. Achados da auditoria (com evidências)
+## 1. Resultados da Fase 0 (agregados, sem PII)
 
-### 1.1 Dependências remanescentes do Lovable
+**Backup**
 
-| # | Evidência | Impacto | Ação |
+| Item | Valor |
+|---|---|
+| Tamanho | 8.881.047 bytes |
+| sha256 | `d5994a0f…b478d7a` |
+| Ferramentas | pg_dump 18.7, origem PG 17.6; lido com pg_restore 17.12 |
+| Banco restaurado | 47 MB |
+
+**Contagens em `public`** (as demais tabelas têm 0 linhas)
+
+| Tabela | Linhas | Observação |
+|---|---|---|
+| profiles | 14 | — |
+| user_plans | 8 | — |
+| user_roles | 1 | admin |
+| conversations | 142 | — |
+| messages | 471 | — |
+| ai_usage | 210 | — |
+| chat_perf_metrics | 50 | — |
+| knowledge_documents | 200 | — |
+| document_chunks | 10.000 | 200 × 50, todos `queued`, sem embeddings |
+| prescription_catalogs | 28 | — |
+| prescription_jobs | 17 | — |
+| prescription_records | 35 | — |
+| prescription_results | 45 | — |
+| saved_catalogs | 2 | — |
+| financial_transactions | 2 | — |
+| admin_notifications | 7 | — |
+| plan_settings | 5 | — |
+| app_settings | 1 | — |
+| webhook_events | 3 | legado "cannapag" |
+| payments, processed_webhooks, subscriptions, user_subscriptions, cancellation_requests | 0 | — |
+
+**Auth**
+- `auth.users`: 14, todos com hash `$2a$` (bcrypt) e e-mail confirmado.
+- Provedores: e-mail 11, Google 3. MFA: 0.
+
+**Storage**
+
+| Bucket | Objetos | Tamanho |
+|---|---|---|
+| chat-attachments | 77 | 68 MB |
+| prescription-files | 63 | 133 MB (8 objetos acima de 6 MB, máximo 10,4 MB) |
+| prescription-files-pages | 646 | 74 MB |
+| knowledge-documents | 3 | — |
+| blog-images (público) | 2 | — |
+| document-images | 0 | — |
+| `database_export_03_12_26` | 0 | não migrar |
+
+- As 125 referências do banco a arquivos existem.
+- Nenhum código ou policy depende de `owner`, `id` ou `created_at` de `storage.objects`.
+
+**Cron:** 1 job (`finalize-cancellations-hourly`), com a URL antiga e **sem** `x-internal-secret`. Hoje ele recebe 401 a cada hora (bug confirmado).
+
+**Migrations**
+- 57 dos 60 arquivos do repositório são idênticos aos aplicados.
+- 3 nunca foram registradas, mas seus efeitos existem em produção.
+- 5 aplicadas estão ausentes do repositório e foram recuperadas.
+- Reprodução das 60 + 5: 63 OK e 2 falhas:
+  - `20251015003450`: pg_cron em `WITH SCHEMA extensions`;
+  - `20251030024109`: `user_roles` com UUID fixo, que viola a FK num banco vazio.
+- Fora essas falhas, o schema é idêntico ao de produção.
+
+**Outros achados**
+- **N1:** a dedupe de webhooks nunca funcionou (`event_id` × `webhook_id`).
+- O insert em `payments` usa os valores `medico`/`mensal`, mas os enums são `medical`/`monthly`.
+- Realtime: a publicação contém só `app_settings`, embora o frontend também escute `plan_settings`.
+- 62 URLs antigas aparecem só em `messages.attachments`. Elas nunca são lidas e já estão quebradas.
+- Papéis `sandbox_exec*` do Lovable devem ser excluídos.
+
+**Projeto remoto (verificado via MCP, somente leitura)**
+- Vazio: sem tabelas em `public`, sem migrations e sem functions.
+- Extensões instaladas: pgcrypto, supabase_vault, uuid-ossp e pg_stat_statements.
+- Disponíveis: vector 0.8.2, pg_cron 1.6.4, pg_net 0.20.4 e pg_trgm 1.6.
+
+**Restrição de rede desta sessão (verificado):** o container na nuvem **não** alcança o Postgres remoto. A porta TCP 5432 do pooler recusa a conexão e o host direto é somente IPv6. Por isso:
+- o DDL (sem dados) pode ser aplicado daqui via Supabase MCP;
+- a **carga de dados reais** roda **no computador do usuário**, onde o backup já está: por Remote Control, com a aprovação dele, ou por um script que ele executa;
+- o Storage é copiado daqui via HTTPS. As credenciais são injetadas pelo proxy (`request_credential`) e nunca passam pelo chat.
+
+### Achados da auditoria que continuam válidos (resumo; evidências na Rev. 2 e no histórico Git deste arquivo)
+
+**Dependências do Lovable:**
+- L1/L2: `@lovable.dev/cloud-auth-js` em `src/integrations/lovable/index.ts` e `GoogleAuthButton.tsx:17-19`.
+- L3/L4: AI Gateway em `chat-ai/index.ts:301,1007` e `generate-prescription/index.ts:345,1128`.
+- L5: `lovable-tagger`.
+- L6: `index.html` (OG e CSP).
+- L7: `supabase/config.toml` (project_id).
+- L8: cron com URL e JWT fixos.
+- L9: `.env` versionado.
+- L10: arquivos auto-gerados.
+- L11: documentação.
+
+**Pré-existentes, corrigidos na Fase 4A:**
+- rota `/auth/reset-password` inexistente;
+- checkout aceita `user_id`/`email` do cliente;
+- webhook grava a dedupe antes de processar;
+- logs com dados de saúde.
+
+**Riscos técnicos:**
+- PDF e DOCX são enviados como `image_url` no chat; testar no Gemini e usar adaptador nativo se necessário;
+- `usage` no stream exige `stream_options.include_usage`;
+- as chaves legadas acabam no início de 2027;
+- URLs absolutas antigas gravadas em dados.
+
+---
+
+## 2. Arquitetura-alvo e ambientes
+
+| Ambiente | Onde | Dados | Uso |
 |---|---|---|---|
-| L1 | `package.json` → `"@lovable.dev/cloud-auth-js": "^1.1.1"`; `src/integrations/lovable/index.ts` (`createLovableAuth()` → `lovableAuth.signInWithOAuth` → `supabase.auth.setSession(result.tokens)`) | O login com Google passa pelo broker OAuth do Lovable e deixa de funcionar fora dele | Substituir por `supabase.auth.signInWithOAuth` nativo |
-| L2 | `src/components/auth/GoogleAuthButton.tsx:5,17-19` → `lovable.auth.signInWithOAuth("google", { redirect_uri: window.location.origin + "/auth/login-callback" })` | Único consumidor de L1 | Trocar a chamada, mantendo o botão e o callback como estão |
-| L3 | `supabase/functions/chat-ai/index.ts:301,642,1007-1018` → `fetch('https://ai.gateway.lovable.dev/v1/chat/completions')`, `LOVABLE_API_KEY`, `model 'google/gemini-2.5-pro'`, `max_tokens: 8000`, `stream: true` | O chat inteiro depende do gateway | Apontar para a API Gemini direta |
-| L4 | `supabase/functions/generate-prescription/index.ts:10,345-352` (extração com `google/gemini-2.5-flash`, multimodal) e `:1128-1139` (geração com `google/gemini-2.5-pro`, `max_tokens: 8000`, sem streaming) | A geração de prescrições depende do gateway | Idem |
-| L5 | `vite.config.ts:4,12` → `componentTagger()` de `lovable-tagger` (somente em modo development) | Não afeta o build de produção | Remover o plugin e a devDependency (baixo risco) |
-| L6 | `index.html:24,26,27` → `og:image`/`twitter:image` em `https://lovable.dev/opengraph-image-p98pqg.png`, `twitter:site @lovable_dev`; `index.html:50` CSP `connect-src … https://*.lovableai.com https://*.lovable.app` | Prévia de compartilhamento com a marca Lovable e CSP com domínios legados | Trocar a imagem OG por um asset próprio em `public/` (é metadado, não UI) e remover os domínios Lovable da CSP |
-| L7 | `supabase/config.toml:1` → `project_id = "dikgmythsvmdbdpjdjmc"` | O CLI apontaria para o projeto antigo | Atualizar para o novo ref |
-| L8 | `supabase/migrations/20251015003450_*.sql:15` e `20251015154104_*.sql:14` → `net.http_post(url:='https://dikgmythsvmdbdpjdjmc.supabase.co/functions/v1/finalize-cancellations', headers … "Bearer eyJ…"` (JWT com `role: anon`, decodificado) | O cron aponta para o projeto antigo, com URL e chave fixas | Recriar o job no projeto novo (Fase 4) |
-| L9 | `.env` (versionado, **repositório público**) → `VITE_SUPABASE_URL/PROJECT_ID/PUBLISHABLE_KEY` do projeto antigo e mais 11 `VITE_*` | Valores públicos (anon, `pk_live`, price IDs); o histórico do Git não contém `sk_live`, `whsec_`, `service_role` nem `LOVABLE_API_KEY` (verificado com `git log -S`) | Passar a usar as variáveis de ambiente da Netlify e um `.env.example` |
-| L10 | `src/integrations/supabase/client.ts:1` e `src/integrations/lovable/index.ts:1` → "auto-generated by Lovable" | O editor Lovable pode regenerar esses arquivos se continuar conectado ao GitHub | Desconectar o Lovable do repositório após a migração |
-| L11 | Documentação (`README.md`, `DEPLOY.md`, `ARCHITECTURE.md`, `baseline/*`, `.lovable/`) cita o Lovable e `LOVABLE_API_KEY` | Apenas documentação | Atualizar o `DEPLOY.md`/`README` na fase final |
+| **Local descartável** | Container desta sessão: Supabase CLI + Docker; se falhar, PG 17 local | Backup real em pasta `700` fora do Git, apagado ao final | Replay de migrations, ensaio de carga, wipe e recarga, ensaio de rollback, testes destrutivos, templates de e-mail (Mailpit do CLI) |
+| **Homologação** | `pbmaoogulctyeclskstq` + site Netlify em modo homologação | Reais (backup de 03/12) + contas de teste marcadas | Testes funcionais com isolamento (§3.H) |
+| **Produção** | O **mesmo** `pbmaoogulctyeclskstq` após o corte | Reais (export novo do Lovable no corte), sem nenhum dado de teste | Operação definitiva |
 
-### 1.2 Achados críticos (bloqueiam ou tornam arriscada a migração)
+**Serviços externos**
+- Gemini API (gate G-IA).
+- Stripe: chaves de teste na homologação, live só após o corte.
+- Brevo: bloqueado na homologação, exceto para a allowlist.
+- Netlify.
 
-1. **As migrations NÃO reconstroem o banco.** Seis tabelas presentes em `src/integrations/supabase/types.ts` não são criadas por nenhuma migration: `payments` (usada em `stripe-webhook/index.ts:138`), `document_blocks`, `document_images`, `document_tables`, `processing_jobs` e `webhook_events`. Além disso:
-   - O bucket `document-images` só aparece em policies (`20260429003010_*.sql:137,160`) e nunca é criado.
-   - `20251030024109_*.sql` insere `user_roles` com um UUID fixo, sem `WHERE EXISTS`. Em um banco vazio, isso viola a FK com `auth.users`.
-   - Há DML de dados de produção: `20251015154146_*.sql` faz `DELETE` por id fixo, e há vários `UPDATE public.profiles/user_plans`.
-   - **Consequência:** a fonte da verdade é o `.backup`, e não as migrations.
-2. **O cron de cancelamento provavelmente está quebrado em produção.** `finalize-cancellations/index.ts:16-19` exige o header `x-internal-secret`, mas o job versionado envia apenas `Authorization: Bearer <anon>`, o que resulta em 401 a cada hora. É preciso confirmar no backup (`cron.job`) se alguém corrigiu o job manualmente.
-   - **Risco na migração:** se `cron.job` for restaurado, o banco novo continuará chamando o projeto **antigo**.
-3. **URLs absolutas do projeto antigo gravadas em dados.** `ChatArea.tsx:203` e `BlogEditor.tsx:163` usam `getPublicUrl()` e persistem URLs `https://dikgmythsvmdbdpjdjmc.supabase.co/storage/v1/...` (em `messages.attachments[].storage_url` e nos posts do blog). Essas URLs quebram quando o Lovable for desligado e exigem reescrita controlada.
-4. **Fim das chaves legadas no início de 2027.** Hoje (2026-12-03), 17 functions usam `SUPABASE_SERVICE_ROLE_KEY` e o frontend usa a chave `anon` (JWT). O projeto novo deve nascer com `sb_publishable_`/`sb_secret_`, com fallback para as legadas.
-5. **Anexos PDF e DOCX no chat** são enviados como `image_url` com data URI (`chat-ai/index.ts:900-960`). O endpoint OpenAI-compat do Gemini documenta entrada de **imagem**; para PDF isso não está garantido, e o Gemini não suporta DOCX nativamente.
-   - **Conclusão:** é preciso testar o comportamento atual em produção e no Gemini direto antes do corte. Se o PDF falhar no endpoint compatível, usar um adaptador para a API nativa (`streamGenerateContent?alt=sse` com `inline_data`) que reemita deltas no formato OpenAI, sem mudar o frontend.
-6. **Contabilização de uso:** `chat-ai/index.ts:~1100` lê `json.usage` do stream para gravar `ai_usage`. No Gemini direto é preciso enviar `stream_options: { include_usage: true }` e validar que `usage` chega no último chunk.
+**Secrets das Edge Functions**
 
-### 1.3 Outros achados (pré-existentes; os 4 primeiros são corrigidos na Fase 4A, por decisão do usuário)
+| Secret | Homologação | Produção (troca no corte) |
+|---|---|---|
+| `APP_ENV` | `homolog` | `production` |
+| `STRIPE_SECRET_KEY` | `sk_test_…` | `sk_live_…` |
+| `STRIPE_WEBHOOK_SECRET` | `whsec_` do endpoint de teste | `whsec_` do endpoint live novo |
+| `VITE_PRICE_*` (8) | price IDs de teste | price IDs live |
+| `HOMOLOG_EMAIL_ALLOWLIST` | e-mails das contas de teste | removido |
+| `BREVO_API_KEY` | opcional (só com a guarda ativa) | real |
+| `GEMINI_API_KEY` | igual nos dois ambientes | igual nos dois ambientes |
+| `INTERNAL_FUNCTIONS_SECRET` | um valor | **novo** valor |
+| `APP_BASE_URL`, `STRIPE_SUCCESS_URL`, `STRIPE_CANCEL_URL` | URL da homologação | domínio de produção |
 
-- **Senha:** `ForgotPassword.tsx:45` redireciona para `/auth/reset-password`, mas essa rota **não existe** em `App.tsx` (vai para `NotFound`). O fluxo de recuperação de senha já está quebrado hoje.
-- **Checkout:** `create-checkout-session` usa `verify_jwt=false`, não autentica e aceita `metadata.user_id` e `customer_email` vindos do cliente. Um usuário poderia vincular uma assinatura a outro `user_id`. Recomenda-se uma correção separada.
-- **Idempotência do webhook:** `stripe-webhook/index.ts:82-104` grava `processed_webhooks` **antes** de processar. Se o processamento falhar, o retry do Stripe é descartado como duplicado.
-- **Price IDs:** `stripe-webhook` lê os price IDs de secrets chamados `VITE_PRICE_*` (`:108-115`). Esses nomes precisam existir como secrets das Edge Functions no projeto novo.
-- **Dados de saúde em log:** `chat-ai` registra trechos das mensagens dos usuários (`User message: "…"`), o que é dado sensível (LGPD). Avaliar a remoção numa fase posterior.
-- **Imports Deno:** `deno.land/std@0.168/0.190 serve`, `deno.land/x/xhr`, `esm.sh/stripe@14.21.0`, `esm.sh/@hyzyla/pdfium` e `imagescript`. Manter como estão, salvo falha comprovada de deploy em staging (sem refatoração desnecessária).
-- **CORS:** `*` em todas as functions. Manter por paridade; opcionalmente restringir ao domínio depois do corte.
-- **OpenAI:** não há uso no código (nenhum `api.openai.com` nem `OPENAI_API_KEY`). Restam apenas `document_chunks.embedding vector(1536)`, o índice `ivfflat` e `search_similar_chunks` (`20251010230531_*.sql`). O RAG atual usa `ILIKE` (`chat-ai searchKnowledgeBase`, 15 consultas e `limit(5)`) e não precisa de embeddings. Trata-se de dependência **legada**: nenhuma chave OpenAI é necessária.
-- **Brevo (em uso):** `validate-signup` e `complete-profile` usam `/v3/contacts`; `send-cancellation-email` usa `/v3/smtp/email`. `api.brevo.com` na CSP do frontend é legado, pois o frontend não chama o Brevo.
-- **Fluxos de Auth (ok para Supabase nativo):**
-  - Cadastro: `admin.createUser` com `email_confirm: true` (`validate-signup:207`).
-  - Conclusão de perfil: `getClaims`, `updateUserById` e `generateLink` (`complete-profile`).
-  - Senha e e-mail: login com senha, troca de e-mail e de senha (`SettingsModal`).
-  - Os e-mails de Auth (reset e troca de e-mail) exigem SMTP próprio.
-- **Realtime:** `useAppSettings.ts:24` e `usePlanSettings.ts:49` dependem de `app_settings`/`plan_settings` na publicação `supabase_realtime` (`20260503020058_*.sql`). A publicação precisa ser recriada.
-- **Build:** coexistem `bun.lock`, `bun.lockb` e `package-lock.json`. Padronizar em npm (`npm ci`) e fixar `NODE_VERSION=20`. `public/apreNura.mp4` tem 60 MB (servido como asset; atenção à banda).
-- **Repositório público:** backups, dumps, listas de usuários e logs de reconciliação **nunca** podem ser versionados.
+Os secrets são cadastrados **pelo usuário no dashboard**, nunca pelo chat.
 
 ---
 
-## 2. Arquitetura-alvo
+## 3. Fases
 
-- **Netlify:** SPA estática (`npm run build` → `dist`), rewrite `/* /index.html 200` e variáveis `VITE_*` no escopo Builds.
-- **Supabase próprio:** Postgres restaurado do backup, Auth nativo (e-mail/senha e Google com OAuth client próprio), Storage com os 6 buckets, 18 Edge Functions, pg_cron e pg_net com segredo no Vault.
-- **Serviços externos:** Gemini API (`GEMINI_API_KEY`), Stripe (mesma conta, novo endpoint de webhook) e Brevo (mesma conta, API e SMTP).
+### Fase 1 — Preparativos (autorizada nesta etapa; sem carga remota de schema ou dados)
 
-**Secrets das Edge Functions no projeto novo**
+**Executado por mim após a aprovação deste plano:**
 
-| Secret | Origem |
-|---|---|
-| `GEMINI_API_KEY` | Novo |
-| `STRIPE_SECRET_KEY` | Dashboard do Stripe |
-| `STRIPE_WEBHOOK_SECRET` | Novo `whsec_` |
-| `BREVO_API_KEY` | Brevo |
-| `INTERNAL_FUNCTIONS_SECRET` | Novo valor aleatório |
-| `APP_BASE_URL`, `STRIPE_SUCCESS_URL`, `STRIPE_CANCEL_URL` | Configuração |
-| `VITE_PRICE_*` (8) | Os mesmos price IDs |
+- **E1. Preservar as 5 migrations recuperadas.**
+  - Antes de versionar, reverificar o conteúdo: somente DDL; o único `INSERT` é o do bucket `document-images` (`on conflict do nothing`); nenhum e-mail, UUID de usuário, token ou segredo.
+  - Copiar para `supabase/migrations/` com as versões originais: `20251013074456`, `20251013084700`, `20251013085109`, `20251015223329` e `20251016024328`, cada uma como `<versão>_recovered_from_backup.sql`.
+  - Cada arquivo recebe um cabeçalho de comentário com a origem ("statements de `supabase_migrations.schema_migrations` do backup de 03/12/2026, sem dados").
+- **E2. Corrigir a reprodutibilidade, com alterações mínimas e comentadas.**
+  - `20251015003450` e `20251015154104`:
+    - `CREATE EXTENSION IF NOT EXISTS pg_cron;` sem `WITH SCHEMA` (o pg_cron exige `pg_catalog`);
+    - o `cron.schedule(...)` com a URL do projeto antigo e o JWT anon passa a ser um comentário explicando que o job é criado por `scripts/migration/50_cron.sql` (Vault, `x-internal-secret`, desativado até o corte);
+    - sem isso, o projeto novo chamaria a **produção Lovable** a cada hora.
+  - `20251030024109`: `INSERT … SELECT … WHERE EXISTS (SELECT 1 FROM auth.users WHERE id = …)`. Num banco vazio é um no-op; o papel admin chega com os dados restaurados.
+  - Registrar em `supabase/MIGRATIONS_RECONCILIATION.md` (fora da pasta de migrations, para o CLI não tentar interpretá-lo):
+    - que esses 3 arquivos divergem do texto aplicado no Lovable, e por quê;
+    - que as 3 migrations nunca registradas (`20260505000001`, `20260510000001`, `20260516000001`) serão registradas normalmente no projeto novo.
+- **E3. Validar localmente a cadeia de 65 migrations.**
+  - Preferido: `supabase start` + `supabase db reset` (Docker). Tentar iniciar o `dockerd` neste container.
+  - Se o Docker ou o espaço em disco não permitirem: PG 17 local como na Fase 0, o que exige o backup reanexado (mesmo sha256) para reaproveitar a DDL de `auth`/`storage`.
+  - Aceite: 65/65 sem erro e `pg_dump --schema-only -n public` normalizado igual ao do backup restaurado.
+- **E4. Inventário remoto somente leitura (MCP), sem nenhuma alteração.**
+  - Existência de `supabase_migrations.schema_migrations`.
+  - Colunas de `auth.users`, `auth.identities` e `auth.mfa_factors` (via `information_schema`), para comparar com as listas de colunas do COPY do backup. A versão do GoTrue pode diferir.
+  - `get_publishable_keys` e `get_advisors`.
+- **E5.** Adicionar `*.backup`, `*.dump`, `*.sql.gz`, `.env.migration` e `migration-workdir/` ao `.gitignore`.
+- **E6.** Atualizar `docs/MIGRATION_PLAN.md` com esta Revisão 3; commit e push no branch `claude/dazzling-hopper-jjq0aq`, com `git show --stat` mostrando apenas os arquivos previstos.
+- **E7.** Parar e entregar o relatório e a lista de ações manuais.
 
-`SUPABASE_URL` e as chaves Supabase são injetadas automaticamente.
+**Ações manuais do usuário** (instruções sequenciais detalhadas entregues no relatório da Fase 1)
 
----
-
-## 3. Fases (ordenadas por dependência)
-
-### Fase 0 — Inventário e verificações somente leitura (sem tocar produção) — RUNBOOK DE EXECUÇÃO
-
-**Insumo:** o usuário anexa o `.backup` (≤ 100 MB) nesta conversa.
-
-**Ambiente:** container isolado desta sessão na nuvem (efêmero). A configuração:
-
-| Item | Configuração |
-|---|---|
-| Workdir | `/root/nura-phase0/`, permissão `chmod 700`, **fora do repositório Git** |
-| Subpastas | `input/` (backup), `pg/` (cluster), `out/` (relatório agregado), `private/` (dados sensíveis, nunca exibidos) |
-| Ferramentas | PostgreSQL 17 (servidor e cliente) e `postgresql-17-pgvector` do repositório oficial PGDG (`apt.postgresql.org`, acessível neste ambiente). Se o arquivo exigir outra versão, instalar a correspondente |
-| Banco | Cluster local com `listen_addresses=''` (somente socket Unix em diretório `700`) e sem porta TCP |
-
-**Garantias:**
-- Nenhuma chamada a Lovable, Stripe, Netlify, Gemini ou Supabase remoto.
-- Nada desta fase é versionado: o backup, o cluster, `private/` e os relatórios ficam fora do Git.
-- No chat, apenas agregados: contagens, nomes de tabelas, objetos de schema e hosts de URL. Sem e-mails, UUIDs de usuários, hashes de senha, conteúdo de mensagens nem valores de headers.
-
-**Passos:**
-
-1. **Integridade e versões**
-   - Calcular o `sha256sum` do arquivo (guardado em `out/`).
-   - Ler o cabeçalho com `pg_restore -l`: versão do arquivo, versão do `pg_dump`, versão do servidor de origem, compressão e número de entradas do TOC.
-   - Confirmar que `pg_restore 17` lê o arquivo.
-2. **Inventário do TOC, sem banco:** contagem de objetos por schema e por tipo (TABLE, TABLE DATA, FUNCTION, TRIGGER, POLICY, INDEX, SEQUENCE, EXTENSION, PUBLICATION TABLE, ACL), com a lista de tabelas, funções, triggers e policies de `public` e das policies de `storage.objects`.
-3. **Extração dirigida, sem banco** (`pg_restore -a -n <schema> -t <tabela> -f -`, analisada localmente):
-   - `cron.job`: nome, agenda, host da URL e **nomes** dos headers, nunca os valores;
-   - `supabase_migrations.schema_migrations`: versões e nomes;
-   - `storage.buckets`: id, public, limite e mime types;
-   - membros da publicação `supabase_realtime`;
-   - extensões e versões.
-4. **Restauração local completa** num banco descartável:
-   - criar antes os papéis do Supabase (`anon`, `authenticated`, `service_role`, `supabase_admin`, `authenticator`, `supabase_auth_admin`, `supabase_storage_admin` e outros que o TOC referenciar, sem LOGIN);
-   - restaurar com `--no-owner --no-acl` e uma lista `-L` que exclui apenas objetos de extensões indisponíveis localmente (`pg_cron`, `pg_net`, `pgsodium`, `vault`, `pg_graphql`, `supabase_vault` etc.);
-   - registrar cada erro, classificado como esperado ou inesperado.
-5. **Baseline:** gravar `private/baseline_counts.csv`; no relatório, apenas contagens.
-   - Para cada tabela de `public`, `auth.users`, `auth.identities`, `storage.buckets` e `storage.objects`: `count(*)` e um checksum determinístico `md5(string_agg(md5(t::text), '' ORDER BY <pk>))`.
-   - Para `storage.objects`: quantidade e soma de `metadata->>'size'` por bucket.
-6. **Verificações dirigidas (somente agregados)**
-
-   | Tema | O que verificar |
-   |---|---|
-   | Webhooks (N1) | colunas de `processed_webhooks` e número de linhas; colunas de `webhook_events` e de `payments` |
-   | Cron (1.2-2) | se o job `finalize-cancellations` envia `x-internal-secret` (nome do header apenas) |
-   | URLs antigas (1.2-3) | quantas linhas contêm `dikgmythsvmdbdpjdjmc.supabase.co`, em quais colunas, varrendo todas as colunas `text`/`varchar`/`jsonb` |
-   | pgvector | `document_chunks`: total de linhas e quantas têm `embedding IS NOT NULL` |
-   | Auth | total de usuários; distribuição de `auth.identities.provider`; usuários sem `encrypted_password` (somente OAuth); usuários sem e-mail confirmado; fatores MFA; algoritmo dos hashes por prefixo (ex.: `$2a$`), em contagem |
-   | Storage (A2) | objetos com `owner` não nulo; objetos com `user_metadata` não nulo; dependência de `storage.objects.owner`, `created_at` ou `id` em funções e policies (por busca no DDL restaurado) |
-   | Stripe | quantidade de registros com `stripe_customer_id` / `stripe_subscription_id`; distribuição de `status` e `plan_type` em `user_plans` / `user_subscriptions` |
-   | Buckets | os 6 buckets existem e têm configuração (public, limite, mime types) |
-   | Realtime | se `plan_settings` está na publicação `supabase_realtime` |
-   | Banco | tamanho total e por tabela, para dimensionar a Fase 1 |
-
-7. **Reconciliação do histórico de migrations (A3)**
-   - Comparar três fontes:
-     - as versões em `schema_migrations` do backup;
-     - os 60 arquivos de `supabase/migrations/`;
-     - a data de entrada de cada arquivo no GitHub (`git log --diff-filter=A --format=%h,%ad`).
-   - Classificar cada migration como: aplicada e presente no repositório; presente no repositório mas não aplicada; aplicada mas ausente do repositório; ou com nome divergente.
-   - Se a coluna `statements` existir no backup, comparar o hash do SQL aplicado com o hash do arquivo do repositório e listar as divergências.
-8. **Teste de reprodutibilidade (A3)**
-   - Num segundo banco descartável, criar as dependências de plataforma (schemas `auth` e `storage` restaurados do backup **somente como DDL**, mais os papéis).
-   - Aplicar os 60 arquivos em ordem, cada um na própria transação, registrando sucesso ou falha e continuando.
-   - Comparar `pg_dump --schema-only -n public` do banco restaurado com o do banco reconstruído pelas migrations, com o diff normalizado e resumido por tipo de objeto.
-   - **Resultado esperado:** a lista objetiva de lacunas que a Fase 2B deve fechar.
-9. **Itens manuais do usuário** (somente leitura, nos painéis; ver checklist no relatório):
-   - **Lovable:** nomes dos secrets; provedores de Auth ativos; confirmação de e-mail; templates; SMTP; Site URL e redirect URLs.
-   - **Stripe:** em modo live e em modo de teste, a lista de webhook endpoints e eventos; produtos e preços; configuração do Customer Portal.
-   - **Google Cloud:** se o projeto da chave Gemini terá faturamento ativo (pré-requisito do §6.2).
-10. **Encerramento**
-    - Parar o cluster e apagar o backup, o cluster e `private/` com `rm -rf`, confirmando que o diretório deixou de existir.
-    - Manter somente `out/PHASE0_REPORT.md` (agregado, sem PII), fora do Git, para referência nesta sessão.
-    - Entregar o resumo no chat.
-
-**Critério de aceite da Fase 0:**
-- relatório com versões, contagens, inventário, reconciliação das migrations e diff de reprodutibilidade;
-- inconsistências e impedimentos listados;
-- requisitos para a Fase 1;
-- confirmação de que nada sensível foi versionado (`git status` limpo exceto `docs/MIGRATION_PLAN.md`) e de que os dados locais foram apagados.
-
-**Itens da versão anterior deste passo (mantidos como referência)** — workdir fora do Git; o `.gitignore` recebe `migration-workdir/`, `*.backup`, `*.dump`, `*.sql.gz` e `.env.migration` na fase de código.
-
-1. **Inspecionar o backup**
-   - `pg_restore -l nura.backup > toc.txt`.
-   - Registrar a versão do Postgres de origem e garantir `pg_restore ≥ 16` e versão da origem ≤ versão do projeto novo.
-   - Confirmar a presença de `auth.users`, `auth.identities`, `storage.buckets`, `storage.objects`, `cron.job`, `supabase_migrations.schema_migrations` e `vault.secrets`.
-2. **Restaurar o backup num Postgres local descartável** (imagem `supabase/postgres` na mesma versão do projeto novo) e gerar `baseline_counts.csv` com:
-   - `count(*)` e checksum (`md5(string_agg(t::text, '' ORDER BY pk))`) por tabela de `public` e `auth.users`/`auth.identities`;
-   - `storage.objects` por bucket (quantidade e soma de `metadata->>'size'`).
-3. **Confirmar no restore local:**
-   - o conteúdo de `cron.job` (achado 1.2-2);
-   - a contagem de URLs do projeto antigo em colunas `text`/`jsonb` (achado 1.2-3), via script de varredura em `information_schema.columns`;
-   - `document_chunks.embedding IS NOT NULL` (confirma que o pgvector é legado);
-   - a existência dos 6 buckets, incluindo `document-images`.
-4. **Levantar no painel do Lovable (somente leitura)**, registrando apenas os **nomes**:
-   - os secrets configurados;
-   - os provedores de Auth ativos e se a confirmação de e-mail está ligada;
-   - templates de e-mail e SMTP;
-   - Site URL e redirect URLs.
-5. **Gemini:** `GET https://generativelanguage.googleapis.com/v1beta/models` com a chave nova, para confirmar a disponibilidade de `gemini-2.5-pro` e `gemini-2.5-flash`. Se algum estiver descontinuado, escolher o sucessor e submetê-lo aos testes de regressão do §5.
-6. **Stripe (somente leitura):**
-   - listar os endpoints de webhook e os eventos assinados (os 5 tratados: `checkout.session.completed`, `customer.subscription.created/updated/deleted`, `invoice.payment_succeeded/failed`);
-   - conferir a configuração do Customer Portal.
-
-**Aceite:** relatório da Fase 0 com contagens, versões e as confirmações acima, sem nenhum dado pessoal versionado.
-
-### Fase 1 — Preparar o projeto Supabase novo (vazio, não público)
-
-0. **Dois projetos (§6.1):** o projeto novo já criado pelo usuário será a **produção**. O usuário cria um segundo projeto, de **staging**, para ensaios e para o modo de teste do Stripe. Os passos abaixo valem para os dois, com as chaves de cada ambiente.
-1. Região e plano equivalentes; Postgres major ≥ origem.
-2. Ativar as extensões `vector`, `pg_trgm`, `pg_cron` e `pg_net` (schema `extensions`) e o Vault.
-3. Criar as chaves `sb_publishable_` e `sb_secret_`.
-4. **Auth (manual no dashboard):**
-   - Site URL: domínio de produção atual.
-   - Redirect URLs: `https://<domínio>/**`, `https://**--<site>.netlify.app/**` e `http://localhost:8080/**`.
-   - SMTP próprio via Brevo, com remetente verificado e templates de reset e troca de e-mail em PT-BR equivalentes aos atuais.
-   - Paridade de política de senha e confirmação de e-mail com o Lovable.
-5. **Google OAuth:**
-   - Criar um OAuth Client próprio no Google Cloud, com redirect URI `https://<novo-ref>.supabase.co/auth/v1/callback` e origens com o domínio e as URLs da Netlify.
-   - Configurar a tela de consentimento em produção (com verificação, se necessária).
-   - O `sub` do Google é por conta, então os vínculos em `auth.identities` devem ser preservados. Validar com uma conta real na Fase 7.
-
-**Aceite:** projeto acessível somente pela equipe, extensões listadas e provedores configurados.
-
-### Fase 2 — Restauração do banco (backup → projeto novo)
-
-Script: `scripts/migration/20_restore_db.sh`. Ele é idempotente sobre um banco vazio, lê a conexão de variável de ambiente, nunca recebe a conexão como argumento e registra o log sem dados.
-
-1. **Gerar uma lista TOC filtrada** (`pg_restore -l` → filtro → `-L restore.list`) contendo:
-   - schema `public` completo (tipos, tabelas, funções, triggers, índices, policies, grants);
-   - **dados** de `auth.users`, `auth.identities` e `auth.mfa_factors`, se houver;
-   - **policies de `storage.objects`** (DDL de policy apenas; ver A2);
-   - o trigger `on_auth_user_created` em `auth.users`.
-2. **Excluir da lista:**
-   - `auth.sessions`, `auth.refresh_tokens`, `auth.flow_state`, `auth.one_time_tokens` (sem efeito após a troca de chave de assinatura) e `auth.schema_migrations`;
-   - **todos os dados de `storage.*`** (`buckets`, `objects`, `migrations`, `s3_multipart_uploads*`). A [documentação de schema do Storage](https://supabase.com/docs/guides/storage/schema/design.md) manda tratar esse schema como somente leitura e operar "through the Storage API", e linhas de `storage.objects` sem o arquivo físico correspondente geram objetos inacessíveis. Buckets e objetos são criados exclusivamente pela API na Fase 3;
-   - `supabase_migrations.schema_migrations` (o histórico é reconstruído na Fase 2B, não copiado);
-   - `cron.*`, `net.*`, `vault.*`, `realtime.*`, `extensions.*`;
-   - DDL dos schemas gerenciados (`auth`, `storage`), exceto os itens listados no passo 1.
-3. **Ordem de restauração:**
-   1. pre-data de `public`;
-   2. dados de `auth`, com `PGOPTIONS='-c session_replication_role=replica'` para não disparar `handle_new_user` nem duplicar perfis;
-   3. dados de `public`, também em modo replica;
-   4. post-data (índices, FKs, triggers);
-   5. policies de storage.
-   - Usar `--no-owner --single-transaction --exit-on-error` onde possível. Erros esperados de ownership `supabase_admin` são tratados por uma lista de exclusão documentada.
-4. **Pós-restauração:**
-   - recriar a publicação realtime com as mesmas tabelas da origem, conferidas em `pg_publication_tables` no restore local. A migration `20260503020058_*.sql:25` adiciona apenas `app_settings`, mas o frontend também escuta `plan_settings` (`usePlanSettings.ts:49-55`); verificar se esta tabela está na publicação em produção;
-   - executar `ANALYZE`;
-   - conferir os grants para `anon`, `authenticated` e `service_role`.
-5. **Histórico de migrations:** ver a Fase 2B.
-6. **Snapshot T0 para rollback (A6):** imediatamente após a restauração e antes de qualquer tráfego, gerar `pg_dump -Fc` do projeto novo (`public` + `auth.users`/`auth.identities`), guardado fora do Git e criptografado. É a referência das comparações por chave primária do §4.
-7. **Reescrita de URLs** (`30_rewrite_urls.sql`, transacional, com relatório antes e depois):
-   - substituir `https://dikgmythsvmdbdpjdjmc.supabase.co/storage/v1/` pelo novo ref, apenas nas colunas identificadas na Fase 0;
-   - executar **somente após** o Storage estar copiado.
+| # | Ação | Detalhes |
+|---|---|---|
+| M1 | **Supabase → Authentication → Emails/SMTP** | **Não** configurar SMTP próprio. Pela [documentação](https://supabase.com/docs/guides/auth/auth-smtp), sem SMTP próprio o Supabase Auth "will refuse to deliver messages to addresses that are not part of the project's team". É o bloqueio nativo de e-mails reais. |
+| M2 | **Caixa de teste** | Criar 1 caixa de e-mail exclusiva para homologação (ex.: um Gmail novo) e convidá-la para o time da organização Supabase com o papel de menor privilégio disponível. É a única que receberá e-mails de Auth (reset, troca de e-mail). |
+| M3 | **Auth → URL Configuration** | Site URL `http://localhost:8080` (temporário); redirect `http://localhost:8080/**`. A URL da Netlify entra na Fase 5. |
+| M4 | **Auth → Providers** | E-mail ativo; "Confirm email", política de senha e "Allow new users to sign up" iguais aos do Lovable (ver M8). |
+| M5 | **Google Cloud** | Criar um OAuth Client (Web) próprio. Redirect URI `https://pbmaoogulctyeclskstq.supabase.co/auth/v1/callback`; origem `http://localhost:8080`. Colar o Client ID e o Secret em Auth → Providers → Google (só no dashboard). |
+| M6 | **Senha do banco** | Confirmar que o usuário a tem, ou redefini-la em Settings → Database. Guardar num gerenciador de senhas e **nunca** enviar no chat. Opcional: Network Restrictions permitindo só o IP do usuário durante a homologação. |
+| M7 | **Computador do usuário (para a Fase 2)** | Instalar o cliente PostgreSQL ≥ 17 (`pg_restore`/`psql`). Escolher: **(a)** Remote Control no app Claude desktop (Settings → Claude Code → Remote Control) com uma pasta de trabalho que contenha uma cópia do backup (não a pasta home), ou **(b)** executar o script manualmente. Informar o sistema operacional. |
+| M8 | **Painel do Lovable (somente leitura, pendente desde a Fase 0)** | Informar apenas **nomes e configurações**: secrets, provedores de Auth, confirmação de e-mail, política de senha, SMTP/templates, Site URL e redirects, Auth Hooks. |
+| M9 | **Stripe, modo de teste** | Pode ser adiantado. Criar os 8 preços espelhados (mesmos valores e intervalos) e informar os 8 `price_…` de teste (são IDs públicos). No modo live, apenas listar (leitura) os endpoints, eventos e a configuração do Customer Portal. |
+| M10 | **Gemini** | Chave de um projeto Google Cloud **com faturamento** e análise jurídica do gate G-IA (§6.2). Obrigatório antes da Fase 4. |
+| M11 | **Congelamento** | Recomenda-se congelar alterações no Lovable (código e schema) até o corte. Toda mudança feita lá precisa ser comunicada. |
 
 **Aceite:**
-- contagens e checksums idênticos ao `baseline_counts.csv`, exceto nas tabelas excluídas intencionalmente;
-- `SELECT count(*) FROM auth.users` igual ao da origem;
-- `encrypted_password` idêntico em uma amostra por hash md5;
-- triggers, policies e funções iguais ao restore local (diff de `pg_dump --schema-only` local × novo sem diferenças em `public`).
+- migrations preservadas no branch;
+- replay local 65/65 com schema idêntico;
+- inventário remoto entregue;
+- M1–M7 confirmados pelo usuário;
+- nada aplicado no banco remoto.
 
-### Fase 2B — Histórico de migrations e schema reproduzível (A3)
+### §3.H — Estratégia de homologação com dados reais no projeto único
 
-1. **Insumo:** a reconciliação e o teste de reprodutibilidade da Fase 0 (passos 7–8).
-2. **Baseline:** gerar uma migration única `supabase/migrations/<ts>_baseline_production.sql` a partir do schema **efetivo** restaurado. Ela inclui:
-   - `public` completo;
-   - policies de `storage.objects` e a criação idempotente dos 6 buckets (`insert … on conflict do nothing`, o padrão da documentação de cópia de Storage);
-   - o trigger em `auth.users`;
-   - extensões;
-   - a publicação realtime.
-   - Ficam fora: dados de usuários, o cron com segredo (que continua em `50_cron.sql` com Vault) e o DML histórico (por exemplo, os `DELETE` e `UPDATE` por id fixo).
-3. **Seeds:** dados de configuração necessários a uma instância nova (`plan_settings` e `app_settings`, conforme a Fase 0) vão para `supabase/seed.sql`, sem PII. O papel admin **não** vai em seed; é atribuído por um procedimento manual documentado.
-4. **Arquivamento:** mover as 60 migrations antigas para `supabase/migrations_legacy/`, preservadas como histórico com um README explicando a reconciliação. No projeto novo, registrar somente o baseline como aplicado (`supabase migration repair --status applied <ts>`).
-5. **Prova de reprodutibilidade:** em uma instância vazia (Supabase local via CLI ou branch descartável), executar `supabase db reset` com baseline e seed. O `pg_dump --schema-only` dos schemas `public`, `storage` (somente policies) e dos triggers de `auth` deve ser **idêntico**, após normalização, ao do projeto restaurado. A partir daí, toda mudança de schema entra como migration incremental.
+**H1. Contas de homologação**
+- Contas novas e marcadas, sem colidir com usuários reais: e-mails da caixa M2 com sufixo `+nurahomologNN`, mais contas criadas pelo próprio fluxo `validate-signup` → `complete-profile`.
+- Os perfis cobrem: gratuito, médico, veterinário, jurídico, especialista e admin (o papel admin é atribuído manualmente a uma conta de teste).
+- Ficam registradas na tabela `homolog_guard.allowed_emails`.
+- 2 ou 3 contas reais da equipe podem ser adicionadas temporariamente à allowlist, só para provar o login com senha antiga e o login Google com o mesmo `user_id`, com o consentimento dos titulares.
 
-**Aceite:** diff vazio entre a instância reconstruída pelo repositório e a produção restaurada; CI ou script `validate_schema.sh` documentado.
+**H2. Acesso restrito**
+- **Custom Access Token Hook** (`scripts/migration/15_homolog_guard.sql`). Disponível no plano Pro e executado "each time a new JWT is created", inclusive em login por senha, OAuth e refresh.
+  - A função `homolog_guard.access_token_hook(event)` retorna `{"error":{"http_code":403,"message":"Ambiente de homologação restrito"}}` para qualquer usuário fora da allowlist.
+  - Grants conforme a [documentação](https://supabase.com/docs/guides/auth/auth-hooks): execute para `supabase_auth_admin` e revoke de `anon`, `authenticated` e `public`.
+  - O usuário ativa o hook no dashboard (Auth → Hooks). Ele é **removido no corte**.
+- RLS existente: as 30 tabelas com RLS e policies.
+- Site Netlify de homologação sem divulgação, com `X-Robots-Tag: noindex` e proteção por senha se o plano Netlify permitir.
+- Network Restrictions opcional no banco (M6).
 
-### Fase 3 — Transferência do Storage pela API oficial (6 buckets) (A2)
+**H3. E-mails reais bloqueados**
+- Auth: sem SMTP próprio, as mensagens chegam só ao time (M1/M2).
+- Edge Functions (guarda na Fase 4A, `_shared/env.ts`): com `APP_ENV=homolog`:
+  - `send-cancellation-email` envia apenas para `HOMOLOG_EMAIL_ALLOWLIST`; os demais destinatários são suprimidos com log técnico e resposta 200;
+  - a sincronização de contatos Brevo (`validate-signup:249`, `complete-profile:254`) é desativada.
+- Com `APP_ENV` ausente ou inválido, as functions que enviam e-mail ou chamam o Stripe respondem 500 (**fail-closed**).
 
-Buckets: `knowledge-documents`, `chat-attachments`, `blog-images` (público), `prescription-files`, `prescription-files-pages` e `document-images`. A configuração de cada bucket vem do inventário da Fase 0.
+**H4. Operações financeiras live bloqueadas**
+- Na homologação, somente `sk_test_`, `whsec_` de teste e price IDs de teste.
+- Guarda fail-closed: com `APP_ENV=homolog`, a function exige o prefixo `sk_test_`; `stripe-webhook` rejeita eventos com `livemode=true`; o frontend exige `pk_test_` quando `VITE_APP_ENV=homolog`.
+- Os `cus_`/`sub_` live presentes nos dados reais não existem no modo de teste: qualquer chamada com eles falha sem efeito no live. O endpoint live do Lovable permanece intocado.
 
-**Princípio:** nenhuma linha de `storage.buckets` ou `storage.objects` é inserida, atualizada ou removida via SQL no projeto novo. Bucket e objeto são criados pela API do Storage, que grava os metadados de forma consistente com o arquivo físico, conforme [schema/design](https://supabase.com/docs/guides/storage/schema/design.md) e [copy-from-platform-s3](https://supabase.com/docs/guides/self-hosting/copy-from-platform-s3.md).
+**H5. Tarefas agendadas desligadas**
+- As migrations não criam job (E2).
+- `50_cron.sql` cria o job com `active := false`.
+- Um teste manual do cron só roda depois de uma consulta prévia confirmar que todas as `cancellation_requests` vencidas pertencem a contas de teste.
 
-1. **Buckets:** criar com `storage.createBucket(id, { public, fileSizeLimit, allowedMimeTypes })` com os valores da origem. Se a Fase 2B criar os buckets via baseline, conferir que os valores são iguais.
-2. **Origem — função temporária no Lovable** (exige autorização explícita, pois altera o projeto atual): `export-storage-tmp`.
-   - Usa `verify_jwt=false`, o header `x-export-secret` validado contra um secret aleatório de uso único e um limite de taxa.
-   - É somente leitura e usa apenas a API do Storage: `list()` recursivo por bucket (nome, `metadata.size`, `mimetype`, `cacheControl`, `eTag`) e `createSignedUrls()` de curta duração (≤ 15 min) em lotes.
-   - Não grava, não remove e não registra paths nem URLs em log.
-3. **Cópia — script local** `40_copy_storage.ts`:
-   - baixa pela signed URL e calcula o sha256;
-   - envia ao destino pela API com o **mesmo path**, `contentType` e `cacheControl` de origem, e `upsert: false`;
-   - arquivos de até 6 MB usam upload padrão; os maiores usam upload resumível (TUS), conforme [standard-uploads](https://supabase.com/docs/guides/storage/uploads/standard-uploads.md), ou o endpoint S3 do projeto novo;
-   - preserva `user_metadata`, se a Fase 0 mostrar uso, pela opção `metadata` do upload (suporte a validar no SDK na execução);
-   - é retomável, com manifest (path, tamanho, sha256) **fora do Git**.
-4. **Verificação pós-cópia** (somente leitura): `list()` no destino e download de amostra e conferência de sha256 de 100% dos objetos. Também uma consulta somente leitura que compara a contagem de `storage.objects` por bucket com o manifest, para provar que não há linhas órfãs nem arquivos sem linha.
-5. **Metadados que mudam (desvio aceito e documentado):** o `id` interno, `owner`/`owner_id` (passa a ser nulo porque o upload usa a chave secreta) e `created_at`/`updated_at` (data da cópia).
-   - A Fase 0 confirma que nenhuma policy, função ou código depende desses campos. Hoje as policies usam apenas o prefixo de pasta `auth.uid()`, preservado pelo path.
-   - Se a Fase 0 encontrar alguma dependência, o tratamento é decidido antes da Fase 3, sem SQL direto em `storage.objects`.
-6. **Encerramento:** remover a função temporária e o secret do Lovable e apagar as signed URLs e os manifests locais após o aceite.
+**H6. Auditoria de isolamento (CDC)**
+- Antes da carga de dados, instalar `migration_audit.change_log` (trigger `AFTER INSERT/UPDATE/DELETE` em `public`, `auth.users` e `auth.identities`), acessível só ao `postgres`.
+- Antes do corte, um relatório agregado prova que as linhas tocadas pertencem a contas de teste, ou são efeitos documentados (ex.: `last_sign_in_at` das contas reais da equipe).
+- O mesmo mecanismo é reaproveitado no rollback (§4).
 
-**Aceite:**
-- 100% dos objetos com o mesmo path, tamanho, sha256, `contentType` e `cacheControl`;
-- contagem de objetos por bucket igual ao inventário de origem;
-- RLS por bucket testada com usuários distintos;
-- URL pública de `blog-images` funcionando.
+**H7. Privacidade:** os testes de IA usam apenas contas de teste e conteúdo sintético; nenhuma conversa ou receita real é enviada ao Gemini.
 
-### Fase 4 — Edge Functions (código mínimo + deploy no projeto novo)
+### Fase 2 — Carga do schema e dos dados reais no projeto remoto (exige autorização explícita)
 
-Alterações de código (branch próprio, revisão antes do merge):
+1. **Ensaio local completo**, obrigatório antes do remoto: schema pelas 65 migrations, guard, CDC, wipe, carga de dados, validação, wipe de novo, recarga. Os resultados precisam ser idênticos.
+2. **Schema remoto (daqui, via MCP, sem PII)**
+   - Aplicar as 65 migrations em ordem, cada uma numa transação com `execute_sql`, e registrar `version`/`name`/`statements` em `supabase_migrations.schema_migrations` com as **versões originais**.
+   - Não usar `apply_migration`, que gera uma versão nova.
+   - As migrations criam vector/pg_trgm em `public` (como em produção) e pg_cron/pg_net.
+3. **Guarda e auditoria:** aplicar `15_homolog_guard.sql` e `audit_cdc.sql`. O usuário ativa o hook (H2); eu testo que um login fora da allowlist recebe 403.
+4. **Carga dos dados (computador do usuário)** com `scripts/migration/20_load_data.sh`.
+   - Ele lê a conexão de variável de ambiente ou de `~/.pgpass`, nunca de argumentos, e aborta se o host não contiver `pbmaoogulctyeclskstq`.
+   - Passos:
+     1. gerar uma lista TOC filtrada a partir do export:
+        - **dados** de todas as tabelas de `public`, `auth.users`, `auth.identities` e `auth.mfa_factors`;
+        - **excluídos:** sessões, refresh tokens, flow_state, one_time_tokens, audit_log, todo o `storage.*`, `cron.*`, `net.*`, `vault.*`, `realtime.*`, `supabase_migrations.*` e os papéis `sandbox_exec*`;
+     2. `pg_restore --data-only -L lista -f data.sql`;
+     3. numa **única transação** `psql -1 -v ON_ERROR_STOP=1`:
+        - desativar os triggers CDC;
+        - wipe: `TRUNCATE` das tabelas de `public` e `DELETE FROM auth.users` (cascata para identities e sessões);
+        - `SET LOCAL session_replication_role = replica` (não dispara `handle_new_user`);
+        - carga;
+        - reativar o CDC.
+   - O mesmo script serve para a carga inicial e para a final (Fase 8): procedimento único, ensaiado.
+5. **Pós-carga:**
+   - `ANALYZE`;
+   - conferência dos grants;
+   - a publicação realtime recebe `app_settings` (paridade) e `plan_settings` (correção D6, via migration da Fase 4A).
+6. **Validação (`validate_counts.sql`):**
+   - contagem e checksum por tabela calculados **sobre a lista de colunas do export**, imune a colunas novas;
+   - a baseline é calculada neste container a partir do mesmo export e comparada aos agregados remotos obtidos via MCP;
+   - `encrypted_password` comparado por md5 numa amostra.
+7. **Snapshot T0** (`pg_dump -Fc`, no computador do usuário, criptografado e fora do Git).
 
-1. **IA (`chat-ai`, `generate-prescription`)**
-   - Criar `supabase/functions/_shared/ai.ts` com a URL base `https://generativelanguage.googleapis.com/v1beta/openai/chat/completions`, `Authorization: Bearer ${GEMINI_API_KEY}` e o mapeamento de modelos `google/gemini-2.5-pro → gemini-2.5-pro` e `google/gemini-2.5-flash → gemini-2.5-flash`.
-   - Trocar somente o `fetch`, a chave e os nomes de modelo nos três pontos citados em L3 e L4. **Prompts, RAG, `max_tokens`, parsing SSE e persistência não mudam.**
-   - Adicionar `stream_options: { include_usage: true }` no chat.
-   - Mapear 429 do Gemini para o 429 atual. O Gemini não retorna 402; erro de cota/billing vira 429 ou 403 → manter as mensagens atuais.
-   - Se o teste de PDF via `image_url` falhar: implementar em `_shared/ai.ts` um adaptador para a API nativa `:streamGenerateContent?alt=sse` (`inline_data`) que produz deltas `choices[0].delta.content` e `usage`. O consumidor continua idêntico.
-2. **Chaves Supabase:** helper `_shared/env.ts` com `getServiceKey()` = `JSON.parse(SUPABASE_SECRET_KEYS).default ?? SUPABASE_SERVICE_ROLE_KEY` e o equivalente para a publishable. Substituir as leituras diretas (padrão repetido nas 17 functions; exemplos: `chat-ai/index.ts:650`, `stripe-webhook/index.ts:77`).
-3. **`verify_jwt`:** validar em staging o comportamento com chaves novas e JWT signing keys.
-   - Todas as functions com `verify_jwt=true` já validam o usuário no código (`getUser`/`getClaims`).
-   - Se o gateway rejeitar, mudar para `verify_jwt=false` **somente** nas functions que já autenticam no código.
-4. **`supabase/config.toml`:** atualizar o `project_id` para o novo ref.
-5. **Cron** (`50_cron.sql`, aplicado manualmente, não como migration versionada com segredo):
-   - guardar `project_url` e `internal_functions_secret` no Vault;
-   - `cron.schedule('finalize-cancellations-hourly','0 * * * *', …net.http_post(url := <vault>/functions/v1/finalize-cancellations, headers := jsonb_build_object('Content-Type','application/json','x-internal-secret', <vault>)))`.
-   - Isso corrige o achado 1.2-2 sem mudar a regra de negócio.
-   - Criar o job **desativado** até o corte, para não finalizar cancelamentos em duplicidade com o sistema antigo.
-6. **Deploy e secrets:** `supabase functions deploy --project-ref <novo>` das 18 functions e `supabase secrets set --env-file` (arquivo local fora do Git, apagado em seguida).
+**Aceite:** contagens e checksums idênticos; `auth.users` = 14; schema remoto = replay local; login fora da allowlist bloqueado.
 
-**Aceite:**
-- as 18 functions implantadas, com `OPTIONS` respondendo CORS;
-- cada function respondendo 401 sem credencial onde aplicável;
-- os testes do §5 aprovados.
+### Fase 3 — Storage pela API oficial (exige autorização; altera o Lovable temporariamente)
 
-### Fase 4A — Correções pré-existentes obrigatórias antes da produção (A1)
+- **Princípio:** nenhuma linha de `storage.*` é criada ou alterada via SQL; tudo passa pela API do Storage.
+- **Buckets:** 6, com as mesmas configurações da origem. O bucket `database_export_03_12_26` **não** é criado (D9).
+- **Origem:** função temporária `export-storage-tmp` no Lovable.
+  - Somente leitura: `list()` recursivo e `createSignedUrls` com validade de até 15 min.
+  - Protegida por `x-export-secret` de uso único.
+  - Sem logs de paths.
+  - A forma de publicá-la no Lovable (prompt no editor do Lovable ou commit mínimo em `main` contendo **apenas** a pasta da função) é decidida com o usuário na autorização.
+- **Cópia:** `40_copy_storage.ts`, executado neste container.
+  - Credenciais pelo proxy (`request_credential`): `apikey` com a chave secreta do projeto novo e `x-export-secret` para a função.
+  - Mesmo path, `contentType` e `cacheControl`; sha256 calculado.
+  - Arquivos acima de 6 MB por upload resumível (TUS).
+  - Manifest fora do Git.
+- **Modo espelho (usado de novo no corte):**
+  - envia objetos novos ou alterados;
+  - **remove pela API** objetos do destino ausentes na origem, ou seja, uploads de teste e arquivos apagados no Lovable.
+- Documentos, chunks e arquivos da base de conhecimento são preservados sem reprocessamento (D8).
 
-Branch próprio, testes e revisão antes do merge. Ficam preservadas as regras de negócio, os textos e o visual existentes (os componentes, o layout e os estilos das telas de auth atuais são reutilizados).
+**Aceite:** manifests idênticos (path, tamanho, sha256) por bucket; RLS por bucket testada com contas de teste; URL pública de `blog-images` funcionando.
 
-1. **Recuperação de senha**
-   - Criar a rota `/auth/reset-password` em `src/App.tsx` e a página `src/pages/auth/ResetPassword.tsx`, reutilizando o layout, o formulário (`react-hook-form` + `zod`) e os componentes de `ForgotPassword.tsx` e `Login.tsx`.
-   - A página aguarda o evento `PASSWORD_RECOVERY` / a sessão via `onAuthStateChange`, chama `supabase.auth.updateUser({ password })` e redireciona para `/auth/login` (ou `/app`).
-   - Aplicar a mesma regra de senha usada hoje em `SettingsModal.tsx` e `complete-profile`.
-   - Atualizar o template de e-mail de reset (Fase 1).
-2. **Segurança do checkout Stripe** (`create-checkout-session`)
-   - Exigir JWT (`verify_jwt=true` e `getUser`/`getClaims` no código).
-   - Derivar `user_id` e `email` **do token**, ignorando `metadata.user_id` e `customer_email` vindos do cliente.
-   - Validar `price_id` contra a allowlist dos 8 preços do ambiente (§6.1).
-   - Buscar ou criar o customer pelo `user_id` (metadata) antes do e-mail.
-   - `Pricing.tsx` continua enviando o mesmo payload (compatível); a UX não muda.
-   - Em `sync-stripe-subscription` e `activate-specialist`, confirmar a mesma regra.
-3. **Idempotência dos webhooks** (`stripe-webhook`, achado N1)
-   - Migration incremental alinhando `processed_webhooks` ao uso real: a coluna existente `webhook_id` continua sendo a chave única com o `event.id`; adicionar as colunas `status` (`processing` | `processed` | `failed`), `attempts`, `last_error` e `provider` (default `'stripe'`).
-   - Fluxo:
-     1. `insert … on conflict (webhook_id) do nothing returning`;
-     2. se já existe com `processed`, responder 200;
-     3. se existe com `processing` recente, responder 409 (o Stripe tenta de novo);
-     4. processar;
-     5. marcar `processed`;
-     6. em caso de erro, marcar `failed` e responder **500**, para o Stripe reenviar.
-   - Toda chamada ao Supabase passa a checar `error`.
-   - Os handlers de negócio (`upsert_user_plan`, `payments`) ficam inalterados, mas tornam-se idempotentes por chave natural: `payments` único por `stripe_invoice_id`/`payment_intent`, a confirmar na Fase 0.
-4. **Dados sensíveis em logs**
-   - Nas 18 functions: remover logs de conteúdo de mensagens, prompts, respostas, e-mails, telefones, CPF/CRM, nomes de arquivos e tokens.
-   - Manter apenas `requestId`, ids técnicos não pessoais (ou o hash do `user_id`), status e latências.
-   - Revisar também os `console.log` do frontend que exponham dados.
-   - Aceite por busca automatizada: nenhum `console.*` interpolando `message`, `email`, `phone`, `cpf` ou `content`.
+### Fase 4 — Edge Functions (exige o gate G-IA e autorização)
 
-**Aceite:**
-- testes manuais e automatizados de cada fluxo;
-- regressão visual das telas de auth, com capturas antes e depois;
-- `stripe trigger` e reenvio de eventos duplicados no modo de teste, com o mesmo efeito no banco.
+- **`_shared/ai.ts`:** URL do Gemini (compatível com OpenAI) e mapeamento de modelos `google/gemini-2.5-pro` → `gemini-2.5-pro` e `google/gemini-2.5-flash` → `gemini-2.5-flash`.
+  - Prompts, RAG (`ILIKE`), `max_tokens`, SSE e persistência não mudam.
+  - Adicionar `stream_options.include_usage`.
+  - Usar o adaptador nativo `streamGenerateContent` somente se o teste de PDF via `image_url` falhar.
+- **`_shared/env.ts`:** secret key nova com fallback para a legada.
+- **`config.toml`** com o novo ref; `verify_jwt` validado.
+- **`50_cron.sql`:**
+  - Vault: `project_url` e `internal_functions_secret`;
+  - job com `x-internal-secret`, criado **desativado**.
+- **Deploy das 18 functions** (MCP `deploy_edge_function` ou CLI), **somente depois** da Fase 4A, para que as guardas de ambiente já estejam presentes.
 
-### Fase 5 — Frontend (código mínimo) e Netlify
+### Fase 4A — Correções obrigatórias e guardas de ambiente (A1 + D6 + §3.H)
 
-1. **Login com Google:** em `GoogleAuthButton.tsx`, usar `supabase.auth.signInWithOAuth({ provider: 'google', options: { redirectTo: window.location.origin + '/auth/login-callback' } })`. Remover `src/integrations/lovable/` e a dependência `@lovable.dev/cloud-auth-js`. `LoginCallback.tsx` já espera a sessão via `getSession()` (o `detectSessionInUrl` padrão do supabase-js processa o retorno), então não muda.
-2. **Vite:** remover `lovable-tagger` de `vite.config.ts` e do `package.json`.
-3. **`index.html`:** trocar `og:image`/`twitter:image` por um asset próprio e remover `@lovable_dev`, `*.lovable.app`, `*.lovableai.com` e `api.brevo.com` da CSP. Manter `*.supabase.co`; se for usado domínio customizado do Supabase, incluí-lo.
-4. **`netlify.toml`** (novo):
-   - `[build] command = "npm ci && npm run build"`, `publish = "dist"`, `environment.NODE_VERSION = "20"`;
-   - redirect `/* → /index.html 200`;
-   - headers de cache longo para `/assets/*`;
-   - remover `bun.lock` e `bun.lockb` para não haver detecção ambígua de gerenciador de pacotes, após confirmar que `npm ci` reproduz o build.
-5. **Variáveis de ambiente:**
-   - `.env` deixa de ser versionado (`git rm --cached .env`) e é criado um `.env.example` sem valores;
-   - as variáveis `VITE_*` (URL e publishable key do projeto novo, `pk_live`, price IDs e URLs) ficam na Netlify, escopo Builds, nos contextos Production e Deploy Previews;
-   - não marcar como "secret" as variáveis que são públicas por natureza.
+1. **Reset de senha:** rota `/auth/reset-password` e `src/pages/auth/ResetPassword.tsx`, reutilizando o layout e os componentes de `ForgotPassword.tsx`/`Login.tsx` e `updateUser({ password })`.
+2. **Checkout** (`create-checkout-session`):
+   - JWT obrigatório;
+   - `user_id` e e-mail extraídos do token;
+   - allowlist dos 8 price IDs do ambiente;
+   - payload de `Pricing.tsx` inalterado.
+3. **Webhook** (`stripe-webhook`):
+   - migration aditiva em `processed_webhooks`: `status`, `attempts`, `last_error` e `provider` (default `'stripe'`);
+   - fluxo `insert … on conflict (webhook_id)` → processar → marcar `processed`; em caso de falha, marcar `failed` e responder 500;
+   - verificar `error` em todas as chamadas.
+4. **`payments`:** mapear os valores da aplicação para os enums da tabela (`medico`→`medical`, `mensal`→`monthly`, etc., conforme os enums `subscription_plan`/`billing_period` levantados na Fase 0) e garantir idempotência pela chave única existente `payments_charge_id_unique`.
+5. **Realtime:** migration aditiva `ALTER PUBLICATION supabase_realtime ADD TABLE public.plan_settings`.
+6. **Cron:** coberto pela Fase 4 (`50_cron.sql`); a regra de negócio não muda.
+7. **Logs:** remover das 18 functions os logs com conteúdo, e-mails, telefones, CPF/CRM e nomes de arquivos.
+8. **Guardas de ambiente (H3/H4):** `APP_ENV` fail-closed, prefixos de chave Stripe, `livemode`, allowlist de e-mail e Brevo desativado em homologação. Em produção (`APP_ENV=production`), o comportamento fica idêntico ao atual.
 
-**Aceite:**
-- `npm ci && npm run build` sem erros;
-- `grep -ri lovable dist/` vazio;
-- `grep -E "sk_live|whsec_|sb_secret_|service_role" dist/` vazio;
-- deep links (`/app`, `/blog/<slug>`, `/admin/finance`) respondendo 200 na Netlify.
+**Regras:**
+- todas as migrations novas são **aditivas**, para que o COPY do export final do Lovable (schema antigo) continue carregando sem erro;
+- o processamento da base de conhecimento não é alterado (D8).
 
-### Fase 6 — Stripe, com isolamento total entre teste e produção (A4)
+### Fase 5 — Frontend e Netlify (homologação)
 
-Regras detalhadas no §6.1. O webhook ativo não é alterado até o corte.
+- `GoogleAuthButton.tsx` usa `supabase.auth.signInWithOAuth`. Remover `src/integrations/lovable/`, `@lovable.dev/cloud-auth-js` e `lovable-tagger`.
+- `index.html`: OG e CSP, sem mudança visual.
+- `netlify.toml`: `npm ci && npm run build`, `dist`, `NODE_VERSION=20`, rewrite SPA, cache de `/assets/*` e `noindex` enquanto durar a homologação.
+- Remover `bun.lock*`; `.env` sai do índice do Git e entra um `.env.example`.
+- **Site Netlify único**, criado pelo usuário:
+  - durante a homologação, a branch de produção do site é a branch de migração, com variáveis de homologação (URL e publishable key do projeto novo, `pk_test_`, preços de teste, `VITE_APP_ENV=homolog`);
+  - no corte, a branch passa a ser `main`, com as variáveis live.
+- Adicionar a URL Netlify ao Site URL/redirects do Auth e às origens do OAuth Google.
 
-1. **Staging (somente modo de teste):**
-   - projeto Supabase de staging com secrets `sk_test_`, `whsec_` de teste e price IDs de teste;
-   - Netlify Deploy Previews com `pk_test_` e price IDs de teste;
-   - endpoint de teste `https://<ref-staging>.supabase.co/functions/v1/stripe-webhook` com os 5 eventos;
-   - executar checkout, portal, cancelamento, reversão, falha de pagamento e reenvio duplicado.
-2. **Produção** (manual, na janela de corte e com autorização):
-   - no projeto de produção, somente `sk_live_` / `whsec_` live / price IDs live;
-   - criar o **novo** endpoint live com os mesmos eventos;
-   - **não** desativar o antigo antes do momento T.
-3. **Reconciliação** (`60_stripe_reconcile.ts`)
-   - Usa uma chave **restrita somente leitura** (`rk_live_…`, com permissões de leitura em Customers, Subscriptions, Invoices e Events), nunca a `sk_live_`.
-   - Para cada `stripe_customer_id`/`subscription_id` do banco, compara status, `current_period_end`, `cancel_at_period_end` e price com `user_plans`/`user_subscriptions` e relata as divergências.
-   - Após o corte, reenvia os eventos posteriores a T_dump ao novo endpoint, deduplicados pelo `processed_webhooks.webhook_id` corrigido na Fase 4A.
+### Fase 6 — Stripe (modo de teste na homologação; live só no corte)
 
-**Aceite:**
-- divergências zeradas ou justificadas;
-- teste de fumaça live (valor baixo ou cupom 100%, com aprovação) criando o plano no banco novo;
-- portal com `return_url` correto;
-- auditoria provando que nenhum ambiente mistura chaves.
+- Endpoint de **teste** `https://pbmaoogulctyeclskstq.supabase.co/functions/v1/stripe-webhook` com os 5 eventos.
+- Testar com contas de teste: checkout de cada plano/ciclo, portal, cancelamento, reversão, falha de pagamento e reenvio duplicado (mesmo efeito no banco).
+- Reconciliação (`60_stripe_reconcile.ts`) com chave restrita **somente leitura** `rk_live_` injetada pelo proxy: compara os `cus_`/`sub_` reais do banco com o Stripe live, sem escrita.
 
-### Fase 7 — Staging completo e testes (Netlify Deploy Preview + Supabase novo)
+### Fase 7 — Bateria completa na homologação
 
-Executar toda a bateria do §5 com contas de teste e com 2 ou 3 contas reais da equipe (login com senha antiga e com Google).
+Todos os itens do §5, mais o relatório de isolamento (H6). O rollback (§4) é ensaiado no **ambiente local**.
 
-### Fase 8 — Corte (janela de manutenção, exige autorização)
+### Fase 8 — Corte (janela de manutenção; exige autorização)
 
-1. **Congelamento:** comunicar aos usuários e colocar o app antigo em modo leitura (ou aviso de manutenção).
-2. **Delta de dados:**
-   - **Opção A:** novo export do Lovable (limite de 1 a cada 24 h) com a Fase 2 completa repetida (recomendada, porque o script é reproduzível).
-   - **Opção B:** descartada por depender de timestamps (ver §4).
-   - Repetir a Fase 3 incrementalmente (o script pula objetos com o mesmo hash).
-3. **Ativações:** ativar o webhook Stripe novo e desativar o antigo; ativar o cron novo.
-4. **DNS:** apontar o domínio para a Netlify (feito pelo usuário; nada é alterado agora). Atualizar `APP_BASE_URL` se necessário.
-5. **Pós-corte:**
-   - reenviar eventos Stripe desde T;
-   - executar `30_rewrite_urls.sql`;
-   - executar a reconciliação final.
-6. **Comunicação:** todos os usuários precisarão **entrar novamente**, pois as sessões não migram; as senhas continuam válidas.
+1. **Antes da janela:**
+   - comparar `schema_migrations` e o schema do **export novo** com o repositório. Se o Lovable tiver mudado o schema, recuperar a mudança como migration e aplicá-la antes da carga;
+   - integrar `main` ao branch de migração e revisar.
+2. **Congelamento** do app antigo (aviso de manutenção) e **export novo** do Lovable, entregue ao container (baseline) e ao computador do usuário (carga).
+3. **Eliminação dos dados de teste e sincronização com o Lovable:**
+   1. gerar o relatório final de isolamento H6 e depois desativar o CDC de homologação;
+   2. executar `20_load_data.sh` no modo final: o wipe remove **todos** os registros de `public` e todos os usuários, inclusive as contas e os dados de teste, e recarrega exatamente o export novo;
+   3. limpar `auth.audit_log_entries`, `cron.job_run_details` e `net._http_response` gerados na homologação;
+   4. executar o Storage em modo espelho contra o Lovable (remove os uploads de teste e envia o delta);
+   5. no dashboard, desativar o hook e depois executar `DROP SCHEMA homolog_guard`;
+   6. remover `HOMOLOG_EMAIL_ALLOWLIST`;
+   7. os dados no modo de teste do Stripe permanecem isolados no modo de teste da conta; a limpeza é opcional.
+4. **Prova de limpeza e reconciliação:**
+   - contagens e checksums iguais à baseline do export novo;
+   - zero e-mails `+nurahomolog` em `auth.users`/`profiles`;
+   - manifest do Storage igual ao da origem;
+   - schema `homolog_guard` inexistente;
+   - nenhum `cus_`/`sub_` de teste no banco;
+   - os 2 planos manuais vencidos com hash idêntico ao do export (D7).
+5. **Troca para produção** (checklist assinado):
+   - secrets live (`APP_ENV=production`, `sk_live_`, `whsec_` do **novo** endpoint live com os mesmos eventos, preços live, Brevo, novo `INTERNAL_FUNCTIONS_SECRET` no Vault e nas functions);
+   - SMTP Brevo no Auth, com templates validados antes no Mailpit local;
+   - Site URL e redirects do domínio; consentimento do Google em produção;
+   - Netlify com as variáveis live;
+   - recriar o CDC de rollback (§4) e o snapshot T0.
+6. **Ativações:**
+   - desconectar o Lovable do GitHub **antes** do merge em `main` (com autorização);
+   - merge;
+   - ativar o webhook live novo e desativar o antigo;
+   - ativar o cron;
+   - o usuário aponta o DNS para a Netlify.
+7. **Pós-corte:**
+   - reenviar os eventos Stripe desde T (dedupe corrigida);
+   - executar `30_rewrite_urls.sql` (`messages.attachments`);
+   - reconciliação `rk_live_`;
+   - comunicar que é preciso entrar novamente, pois as senhas continuam válidas.
 
-### Fase 9 — Pós-corte e desativação do Lovable
+### Fase 9 — Pós-corte
 
-- Monitorar por 7 a 14 dias os logs das functions, `chat_perf_metrics`, `ai_usage` e o Stripe.
-- Manter o projeto Lovable **intacto e sem tráfego** até o aceite final.
-- Depois: desconectar o Lovable do GitHub, excluir a função temporária (se ainda existir), invalidar `LOVABLE_API_KEY` e atualizar `README`/`DEPLOY`/`ARCHITECTURE`.
+- Monitorar por 7 a 14 dias.
+- Manter o Lovable intacto e sem tráfego até o aceite.
+- Depois: remover a função temporária, invalidar `LOVABLE_API_KEY`, remover `migration_audit` e atualizar a documentação.
+- Rotacionar `STRIPE_SECRET_KEY` e `BREVO_API_KEY`.
 
 ---
 
 ## 4. Rollback
 
-**Princípio (A6):** capturar **todas** as alterações de dados (INSERT, UPDATE, DELETE) feitas no projeto novo após o corte, sem depender de colunas `created_at`/`updated_at`, que nem todas as tabelas têm e que o código não atualiza de forma garantida. Usar dois mecanismos independentes que se validam entre si.
-
-1. **Captura de mudanças (CDC por trigger)**
-   - Antes de abrir o tráfego, criar o schema `migration_audit` com a tabela `change_log`: `id bigserial`, `txid bigint default txid_current()`, `at timestamptz default clock_timestamp()`, `schema`, `table`, `op`, `pk jsonb`, `old_row jsonb`, `new_row jsonb`.
-   - Criar o trigger genérico `AFTER INSERT OR UPDATE OR DELETE FOR EACH ROW` em todas as tabelas de `public` e em `auth.users` e `auth.identities`.
-   - A ordem é dada por `id`/`txid`, não por relógio da aplicação.
-   - O acesso é restrito ao `postgres`, com RLS e revoke para `anon`, `authenticated` e `service_role`.
-   - O schema é removido após o aceite final.
-2. **Diff por chave primária contra o snapshot T0** (Fase 2 passo 6)
-   - O script `71_pk_diff.sql` compara cada tabela atual com T0, restaurado num banco auxiliar, por PK com hash da linha:
-     - PK só no atual → INSERT;
-     - PK só em T0 → DELETE;
-     - hash diferente → UPDATE.
-   - Os conjuntos resultantes precisam bater com o `change_log`; divergências bloqueiam o backport.
-3. **Backport** (`70_backport_delta.sql`, gerado)
-   - Reaplicar no banco de origem, na ordem do `change_log`, respeitando as dependências de FK: upserts para I/U e deletes para D.
-   - Detecção de conflito: se a linha da origem mudou desde T_dump (comparada ao hash de T0), registrar para decisão manual em vez de sobrescrever.
-   - Depende de acesso de escrita ao banco do Lovable via a mesma estratégia de função temporária: só com autorização específica, executado em transação.
-4. **Storage:** diff de listagem por path + tamanho + sha256 (manifest destino × manifest T0), detectando objetos novos, alterados e removidos. A cópia de volta é feita pela API do Storage.
-5. **Stripe:** reenviar ao endpoint antigo os eventos posteriores ao corte (deduplicados) e executar a reconciliação do §6.1.
-
 | Momento | Procedimento |
 |---|---|
-| Antes do DNS (Fases 1–7) | Nada a reverter; produção intocada. Descartar o projeto novo, se necessário. |
-| Até 24 h após o corte | Reapontar o DNS para o Lovable; reativar o webhook antigo e desativar o novo; desativar o cron novo; aplicar o backport (itens 1–5) e validar com contagens e checksums. |
-| Após o aceite | Rollback por backup diário/PITR do projeto novo. Remover `migration_audit`. |
+| Antes do corte (Fases 1–7) | A produção nunca é tocada. O projeto remoto pode ser zerado e recarregado pelo mesmo script. |
+| Até 24 h após o corte | Reapontar o DNS para o Lovable; reativar o webhook antigo e desativar o novo; desativar o cron novo. Fazer backport do delta: CDC `migration_audit.change_log` (INSERT/UPDATE/DELETE ordenados por `id`/`txid`, sem depender de timestamps), validado por **diff de PK contra T0** (`71_pk_diff.sql`). Os conflitos vão para decisão manual. Storage: diff de manifest pela API. Stripe: reenviar ao endpoint antigo. A escrita no Lovable só ocorre com autorização específica. |
+| Após o aceite | Backup diário/PITR do projeto. |
 
-**Ensaio obrigatório:** o rollback é ensaiado na Fase 7, em staging, com um banco simulando a origem, fazendo inserções, atualizações e exclusões sintéticas.
+**Ensaio obrigatório** no ambiente local antes do corte, com inserções, atualizações e exclusões sintéticas.
 
-**Gatilhos de rollback:**
+**Gatilhos:**
 - login com falha acima de 2%;
-- erro acima de 5% em `chat-ai` ou `generate-prescription`;
-- webhook Stripe com falhas;
-- divergência de dados na reconciliação.
+- erro acima de 5% em `chat-ai`/`generate-prescription`;
+- falhas de webhook;
+- divergência na reconciliação.
 
 ---
 
-## 5. Critérios de aceitação e testes
+## 5. Critérios de aceitação
 
-**Dados**
-- [ ] Contagens e checksums por tabela iguais ao baseline.
-- [ ] Mesmos UUIDs.
-- [ ] Amostra de 20 usuários com o mesmo `encrypted_password`.
-- [ ] FKs válidas.
+| Área | Critérios |
+|---|---|
+| Dados | Contagens e checksums iguais ao export; mesmos UUIDs; `encrypted_password` igual na amostra; FKs válidas; **2 planos manuais vencidos inalterados (D7)**; 200 documentos e 10.000 chunks preservados (D8) |
+| Auth | Senha antiga; login Google com o mesmo `user_id`; cadastro; troca de e-mail e de senha; logout; admin; reset de senha de ponta a ponta |
+| IA | 20 perguntas de `baseline/test-questions.json` (latência ≤ +20%); streaming e botão "parar"; `ai_usage` > 0; limite gratuito; anexos imagem, PDF, TXT e DOCX; cota de prescrição (consumo e reembolso); `process-document` e `process-catalog-pdf` |
+| Stripe | Checkout por plano (teste); assinatura do webhook; duplicado ignorado; `payments` gravado com os enums corretos; portal; cancelar, reverter e finalizar; sync |
+| Storage | Manifests idênticos; RLS entre usuários; blog e anexos |
+| Frontend | Deep links; Realtime de `app_settings` **e** `plan_settings`; CSP sem erros; desempenho comparável |
+| Isolamento (homologação) | Zero e-mails a não-membros; zero chamadas live; cron inativo; login fora da allowlist recebe 403; relatório H6 limpo |
+| Segurança | `dist/` sem segredos; Git sem backups, manifests ou PII; secrets esperados; função temporária removida; `homolog_guard` removido no corte |
 
-**Auth**
-- [ ] Login com senha antiga.
-- [ ] Login Google de usuário existente (mesmo `user_id`).
-- [ ] Novo cadastro (`validate-signup` → `complete-profile`).
-- [ ] Troca de e-mail e troca de senha.
-- [ ] Logout.
-- [ ] Rotas admin com `verify-admin`.
-- [ ] Reset de senha de ponta a ponta: e-mail → `/auth/reset-password` → nova senha → login (Fase 4A).
+## 6. Segurança
 
-**IA**
-- [ ] 20 perguntas de `baseline/test-questions.json` com latência até o primeiro token ≤ baseline +20%.
-- [ ] Comparação de tamanho e fontes citadas versus as respostas atuais.
-- [ ] Streaming com o botão "parar".
-- [ ] Mensagem do assistente persistida.
-- [ ] `ai_usage` com tokens > 0.
-- [ ] Limite diário do plano gratuito (5 mensagens).
-- [ ] Anexos imagem, PDF, TXT e DOCX: comparar com a produção atual.
-- [ ] Geração de prescrição consumindo e reembolsando a cota (`consume_receituario_quota`/`refund_receituario_quota`).
-- [ ] `process-document` e `process-catalog-pdf`.
+- **Repositório público:**
+  - scripts sem dados nem valores;
+  - conexões por variável de ambiente ou `.pgpass`;
+  - credenciais HTTP somente via `request_credential`, injetadas pelo proxy;
+  - **nunca** segredos no chat.
+- **Artefatos sensíveis** (exports, manifests, T0) ficam fora do Git, em pastas `700` ou criptografados, e são apagados após o aceite.
 
-**Stripe**
-- [ ] Checkout para cada plano/ciclo (modo de teste).
-- [ ] Webhook com assinatura válida (`constructEventAsync`).
-- [ ] Evento duplicado ignorado.
-- [ ] Portal.
-- [ ] `request-cancellation`, `revert-cancellation` e `finalize-cancellations` via cron (log 200 e e-mail Brevo enviado).
-- [ ] `sync-stripe-subscription`.
+### 6.1 Isolamento Stripe com projeto único (substitui o §6.1 da Rev. 2)
 
-**Storage**
-- [ ] Manifests idênticos.
-- [ ] RLS por bucket: um usuário não lê os arquivos de outro.
-- [ ] Imagens do blog e anexos antigos abrem após a reescrita de URLs.
+- **Homologação:** somente chaves de teste.
+- **Produção:** somente live.
+- A troca acontece **uma única vez**, no corte, depois da eliminação dos dados de teste.
+- Proteções em camadas:
+  - fail-closed `APP_ENV` × prefixo da chave;
+  - `livemode` do evento × `APP_ENV`;
+  - `pk_` × `VITE_APP_ENV` no frontend;
+  - allowlist de preços por ambiente;
+  - um endpoint de webhook por modo, cada um com seu `whsec_`;
+  - reconciliação com `rk_` somente leitura;
+  - verificação pós-troca de que nenhum ID de teste restou no banco.
 
-**Frontend e Netlify**
-- [ ] Todas as rotas de `App.tsx` por deep link.
-- [ ] Realtime de `app_settings`/`plan_settings`.
-- [ ] Sem erros de CSP no console.
-- [ ] Lighthouse/TTFB comparável ao atual.
+### 6.2 Gemini (inalterado da Rev. 2)
 
-**Segurança**
-- [ ] `dist/` sem secrets.
-- [ ] O Git não contém backups, manifests nem `.env.migration`.
-- [ ] `supabase secrets list` com os nomes esperados.
-- [ ] Nenhum `sb_secret_`/`service_role` em `VITE_*`.
-- [ ] Função temporária e seu secret removidos.
+- Somente o nível pago, sem File API, cache, grounding ou `store`.
+- Minimização: prompts sem nome, CPF/CRM ou e-mail; logs sem conteúdo.
+- Atualizar a página de Privacidade.
+- **Gate G-IA:** os termos da Gemini API proíbem "clinical practice / medical advice". É necessária análise jurídica (LGPD, art. 11 e art. 33) e, se o uso for vetado, adotar o Vertex AI (DPA e ZDR), com impacto restrito a `_shared/ai.ts`.
 
----
-
-## 6. Segurança e manuseio de dados
-
-- **Repositório público:** scripts versionados somente sem dados e sem valores. Conexões e chaves vêm de variáveis de ambiente locais e nunca de argumentos de linha de comando (para não ficarem no histórico do shell).
-- **Artefatos sensíveis** (backup, manifests, CSVs, logs de reconciliação) ficam em disco criptografado, com retenção definida, e são apagados após o aceite.
-- **Logs dos scripts:** apenas contagens, sem PII.
-- **Rotação:** novos `INTERNAL_FUNCTIONS_SECRET`, `whsec_` e `GEMINI_API_KEY`. Avaliar rotacionar `STRIPE_SECRET_KEY` e `BREVO_API_KEY` após o corte, porque estavam armazenados no Lovable.
-
-### 6.1 Isolamento Stripe teste × produção (A4)
-
-- **Dois projetos Supabase:**
-  - **staging:** somente `sk_test_`, `whsec_` de teste e price IDs de teste. Usa dados de teste ou uma cópia **anonimizada**: e-mails, nomes, CPF/CRM e telefones substituídos, e os `stripe_customer_id`/`subscription_id` live removidos ou anulados, para que nenhum id live chegue ao modo de teste.
-  - **produção:** somente chaves live.
-  - Nunca há troca de chave dentro do mesmo projeto.
-- **Netlify:** o contexto Production recebe `pk_live_` e price IDs live; Deploy Previews e Branch deploys recebem `pk_test_` e price IDs de teste. Cada conjunto vem de variáveis com escopo por contexto.
-- **Fail-closed no código** (Fase 4A/4): o secret `APP_ENV` (`production` | `staging`) obriga, ao iniciar cada function Stripe, `STRIPE_SECRET_KEY` com prefixo `sk_live_` em produção e `sk_test_` fora dela; caso contrário, responde 500 sem chamar o Stripe. O frontend faz a mesma checagem para `pk_`.
-- **Preços:** em produção, a allowlist contém os 8 price IDs live; em staging, os 8 equivalentes criados no modo de teste (produtos e preços espelhados, com os mesmos valores e intervalos). Se ainda não existirem, o usuário cria manualmente.
-- **Webhooks:** um endpoint por ambiente, cada um com seu `whsec_`. A assinatura do evento é validada com o secret do próprio ambiente, e o campo `livemode` do evento é conferido contra `APP_ENV`, com rejeição em caso de divergência.
-- **Credenciais:** a reconciliação usa uma chave restrita (`rk_`) somente leitura. Nenhuma chave Stripe vai para `VITE_*` além da `pk_`.
-
-### 6.2 Gemini: privacidade, retenção e dados sensíveis (A5)
-
-**Fatos dos [termos](https://ai.google.dev/gemini-api/terms) e da [página de ZDR](https://ai.google.dev/gemini-api/docs/zdr):**
-- Nos serviços não pagos, os prompts são usados para melhorar produtos e podem passar por **revisão humana**, e os termos proíbem enviar dados sensíveis. Nos serviços pagos, os dados não são usados para treino e são tratados sob o Data Processing Addendum, mas os prompts e respostas ficam registrados "por período limitado" para detecção de abuso e "podem ser armazenados transitoriamente ou em cache em qualquer país".
-- Para retenção zero garantida e DPA corporativo, o Google indica o **Vertex AI**.
-- Os termos proíbem o uso "em prática clínica" e "para prestar aconselhamento médico" (achado N2).
-
-**Requisitos antes da Fase 4 (gate G-IA, decisão do usuário e do jurídico):**
-1. Análise jurídica (LGPD, art. 11 sobre dados de saúde, e art. 33 sobre transferência internacional) do uso do Gemini API **ou** do Vertex AI para o caso de uso do NuraCan, incluindo a cláusula de uso médico. Se o Gemini API for vetado, trocar para o Vertex AI. A troca impacta apenas `_shared/ai.ts`, com autenticação por service account; os prompts são preservados.
-2. Usar **somente o nível pago**: chave de um projeto Google Cloud com faturamento ativo, verificada antes do uso, e proibição de chaves do nível gratuito.
-3. **Não usar** recursos que retêm dados: File API (os anexos continuam inline em base64, como hoje), cache explícito, grounding com Google Search/Maps e Interactions API com `store`.
-4. **Minimização:**
-   - enviar apenas o necessário, como já ocorre;
-   - não incluir nome, CPF/CRM ou e-mail nos prompts (verificar os prompts de `generate-prescription` que montam o contexto do usuário);
-   - logs sem conteúdo (Fase 4A).
-5. **Transparência:** atualizar `Privacidade.tsx` para citar o subprocessador e a transferência internacional (texto jurídico, fora do escopo de UX).
-6. **Retenção interna:** documentar o prazo de retenção de `messages`, anexos em `chat-attachments` e `prescription_*` e um job de expurgo, se a política exigir; a decisão é do usuário.
-
-### 6.3 Regras desta Fase 0
-
-- O backup e os derivados ficam somente em `/root/nura-phase0/` (`700`).
-- Nada é commitado além de `docs/MIGRATION_PLAN.md`.
-- Ao final, `rm -rf` e verificação de remoção.
-- O relatório no chat traz apenas agregados.
-
----
-
-## 7. Arquivos que serão criados ou alterados nas fases de execução (não nesta etapa)
+## 7. Arquivos
 
 | Tipo | Arquivos |
 |---|---|
-| Novos | `docs/MIGRATION_PLAN.md` (nesta aprovação), `netlify.toml`, `.env.example`, `supabase/functions/_shared/ai.ts`, `supabase/functions/_shared/env.ts`, `src/pages/auth/ResetPassword.tsx`, `supabase/migrations/<ts>_baseline_production.sql`, `supabase/seed.sql`, `supabase/migrations_legacy/` (60 arquivos movidos), `scripts/migration/{20_restore_db.sh, 30_rewrite_urls.sql, 40_copy_storage.ts, 50_cron.sql, 60_stripe_reconcile.ts, 70_backport_delta.sql, 71_pk_diff.sql, audit_cdc.sql, validate_counts.sql, validate_schema.sh}` (o antigo `41_reconcile_storage_meta.sql` foi eliminado: nada de SQL em `storage.objects`) |
-| Alterados | `src/components/auth/GoogleAuthButton.tsx`, `vite.config.ts`, `package.json` e lockfile, `index.html` (somente meta OG e CSP), `supabase/config.toml`, `supabase/functions/chat-ai/index.ts`, `supabase/functions/generate-prescription/index.ts`, leituras de chave nas demais functions, `.gitignore` |
-| Removidos | `src/integrations/lovable/index.ts`, `bun.lock`, `bun.lockb`, `.env` (do índice do Git) |
+| **Fase 1** | `supabase/migrations/2025101307445…_recovered_from_backup.sql` (×5), edição de `20251015003450_*`, `20251015154104_*` e `20251030024109_*`, `supabase/MIGRATIONS_RECONCILIATION.md`, `.gitignore`, `docs/MIGRATION_PLAN.md` |
+| **Fases seguintes** | `scripts/migration/{15_homolog_guard.sql, audit_cdc.sql, 20_load_data.sh, validate_counts.sql, 30_rewrite_urls.sql, 40_copy_storage.ts, 50_cron.sql, 60_stripe_reconcile.ts, 70_backport_delta.sql, 71_pk_diff.sql}`, `supabase/functions/_shared/{ai.ts, env.ts}`, `src/pages/auth/ResetPassword.tsx`, `netlify.toml`, `.env.example`, migrations aditivas da Fase 4A; alterações pontuais em `GoogleAuthButton.tsx`, `App.tsx` (rota), `vite.config.ts`, `package.json`, `index.html`, `config.toml` e nas functions citadas |
+| **Removidos** | `src/integrations/lovable/`, `bun.lock*`, `.env` do índice |
 
-## 8. Verificação desta etapa
+A abordagem de baseline/`migrations_legacy` da Rev. 2 foi **descartada**: com as 5 migrations recuperadas e as 2 correções, a cadeia original é reproduzível, o que evita refatoração.
 
-Após a aprovação:
-1. Atualizar `docs/MIGRATION_PLAN.md` com esta Revisão 2, fazer commit e push e confirmar com `git show --stat` que só esse arquivo mudou.
-2. Instalar as ferramentas locais da Fase 0 (Postgres 17 + pgvector, a partir do PGDG) no container.
-3. Pedir ao usuário que anexe o `.backup` nesta conversa.
-4. Executar o runbook da Fase 0 e entregar o relatório.
-5. **Parar**: não avançar para a Fase 1.
+## 8. Verificação desta etapa (Fase 1)
 
-Nenhuma ação em Lovable, Stripe, Netlify, Supabase remoto, DNS ou produção.
+1. Os 5 arquivos recuperados batem com o sha256 da cópia em `/root/nura-phase0/out` (exceto o cabeçalho); `grep` sem `@`, sem `eyJ` e sem UUIDs de usuário.
+2. Replay local 65/65 e diff de schema vazio.
+3. Inventário remoto obtido só com chamadas MCP de leitura (`list_*`, `get_*` e `execute_sql` com `SELECT` em `information_schema`); nenhuma escrita remota.
+4. `git show --stat` contém apenas os arquivos da linha "Fase 1" do §7; `git status` limpo; push no branch `claude/dazzling-hopper-jjq0aq`.
+5. Relatório final com as instruções M1–M11, passo a passo. **Parar**: a Fase 2 depende de autorização explícita.

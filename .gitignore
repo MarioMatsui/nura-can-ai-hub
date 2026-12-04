@@ -22,3 +22,10 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
+
+# Migração (nunca versionar backups, dumps, manifests ou credenciais)
+*.backup
+*.dump
+*.sql.gz
+.env.migration
+migration-workdir/
