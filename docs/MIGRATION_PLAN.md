@@ -496,8 +496,107 @@ Pasta de trabalho `/tmp/claude-0/s6r` com permissão `700`, fora do Git. Nada co
   1. Desligar "Allow new users to sign up" (`disable_signup` ainda `false`).
   2. Confirmar no conector a limpeza V7 (sonda bloqueada e senha da sonda permitida). Se a carga ocorrer antes, o wipe já remove todas as contas.
 
-**Próximos passos ao retomar**
-1. Conferir o estado (leitura) e concluir a V7.
+### 0.8 Verificação final antes da carga (pedido do usuário, 2026-12-04 ~06:00 UTC)
+
+**Autorizações:** remoção **exclusivamente** das contas temporárias de teste. Nada no Lovable nem em outros projetos.
+
+**Estado lido (somente leitura, 05:56 UTC)**
+- `disable_signup=true`; só o provedor e-mail está habilitado.
+- Remoto:
+  - users: as 2 sondas (`nura-homolog-01`, `nura-probe-blocked`, ambas `@example.com`); 2 identities; 2 sessions; 2 refresh tokens ativos; 2 profiles;
+  - `storage.objects`, `cron.job`, `vault.secrets` e `net` = 0;
+  - RLS desligado em 0 tabelas; 65 migrations;
+  - hook: md5 `5faaf3df…` e ACL `{postgres, supabase_auth_admin}`;
+  - `rls_auto_enable`: ACL `{postgres}`; `ensure_rls` ativo.
+- A limpeza V7 **não** havia sido executada (o pedido de confirmação do conector expirou).
+- Os arquivos do kit são iguais ao commit `45d7390`.
+
+**Passos (a conta permitida é usada nos testes antes de ser removida)**
+1. **Cadastro público:** `POST /auth/v1/signup` com `nura-probe-signup@example.com` → esperado 422 (signups desativados). Se, contra o esperado, criar conta, ela entra na remoção do passo 5.
+2. **Auth Hook:** repetir o login → permitida 200 e bloqueada 403.
+3. **SMTP:** o SMTP não pode ser lido por API pública (a configuração do Auth exige token de gestão). Prova pelo comportamento:
+   - `POST /auth/v1/recover` para `nura-homolog-01@example.com`. Domínio reservado: nunca entrega e-mail;
+   - com o SMTP padrão do Supabase, a documentação diz que o envio a quem não é da equipe é recusado;
+   - registrar a resposta **literal**, sem presumir o formato;
+   - se for 200 (o que indicaria SMTP próprio, ou uma resposta que não revela), declarar o resultado como **inconclusivo** e pedir ao usuário que confira Authentication → Emails → SMTP Settings;
+   - complementar com os logs do Auth via MCP `get_logs` (serviço auth), procurando o motivo do envio ou da recusa.
+4. **Isolamento, releitura geral:**
+   - `list_edge_functions` vazio;
+   - `cron`, `vault` e `net` = 0;
+   - REST anônimo: só `app_settings` e `plan_settings` com linhas;
+   - Storage anônimo vazio;
+   - `get_advisors` (security) com os mesmos avisos herdados;
+   - nenhuma referência a `dikgmythsvmdbdpjdjmc`.
+5. **Remoção das contas temporárias (autorizada):**
+   - `DELETE FROM auth.users WHERE email IN ('nura-homolog-01@example.com','nura-probe-blocked@example.com','nura-probe-signup@example.com')`. A cascata apaga identities, sessions, refresh tokens (via sessions) e profiles;
+   - conferir que tudo ficou em 0, inclusive `public.profiles`;
+   - o conector pode pedir confirmação: o usuário aprova na tela;
+   - apagar localmente `/tmp/claude-0/s5` (senhas e tokens das sondas).
+6. **Relatório:** tudo pronto para a execução do kit no Windows. Após a carga, o usuário me avisa e eu faço a S9:
+   - `validate_counts.sql` no remoto comparado com `vc_local1.txt`;
+   - FKs;
+   - 403 dos usuários reais pelo hook;
+   - REST anônimo.
+
+   Recriar contas de teste depois da carga só com nova autorização.
+
+**Resultados do §0.8 (06:00–06:15 UTC; somente leitura, exceto os logins e as tentativas de teste)**
+1. **Cadastro público.** `/auth/v1/settings` retorna `disable_signup=true` e `mailer_autoconfirm=false`; o único provedor ativo é e-mail. `POST /signup` retorna **422 `signup_disabled`**, e nenhuma conta foi criada.
+2. **Auth Hook.** A conta permitida obteve **200** com token; a bloqueada recebeu **403** "Ambiente de homologação restrito". Os logs do Auth mostram `run_hook` nas duas tentativas. md5 e ACL da função continuam iguais, e a allowlist está com 0 linhas.
+3. **SMTP.** `POST /recover` para `@example.com` retorna 400 `email_address_invalid`: o endereço é rejeitado na validação, antes do envio, por isso o teste **não diz nada sobre o SMTP**. Nos logs do Auth não há nenhum envio de e-mail. A configuração do SMTP não pode ser lida por API pública, e testar com um endereço real enviaria um e-mail de verdade. **O usuário precisa conferir no painel** (Authentication → Emails → SMTP Settings desativado).
+4. **Isolamento.**
+   - Edge functions: nenhuma.
+   - `cron`, `vault`, `net`, `storage.objects`: tudo 0.
+   - RLS ligado nas 30 tabelas; 65 migrations; `pg_graphql` ausente; nenhuma referência ao projeto antigo.
+   - REST anônimo nas 30 tabelas: só `app_settings` (1 linha) e `plan_settings` (5 linhas) retornam algo.
+   - Storage anônimo: os 6 buckets aparecem vazios.
+   - Advisors: os mesmos avisos herdados, mais "Leaked password protection disabled", uma configuração opcional do Auth que não afeta o isolamento.
+5. **Contas temporárias.** Ainda existem 2 users, 2 identities, **3** sessions e 3 refresh tokens (o login acima gerou mais uma sessão) e 2 profiles. **Próximo passo:** o DELETE autorizado, conferir que tudo voltou a 0 e apagar `/tmp/claude-0/s5`.
+
+**Remoção concluída (~06:20 UTC):**
+- `DELETE` retornou exatamente as 2 sondas.
+- `users`, `identities`, `sessions`, `refresh_tokens`, `mfa`, `one_time_tokens`, `profiles`, `user_plans`, `user_roles`, `audit_logs` e `storage.objects` estão todos em 0.
+- Seguem 65 migrations e o md5 do hook não mudou.
+- O login da conta apagada agora dá 400 `invalid_credentials`.
+- `/tmp/claude-0/s5` foi apagado.
+
+**Próximos passos ao retomar:** aguardar o usuário rodar o kit no Windows e então fazer a S9 (validação).
+
+**Dúvida do usuário: "quais binários baixar; é o .backup?"** Respondida só com orientação, sem nenhuma ação no sistema.
+- O `.backup` **não** é o binário. É o arquivo de dados que o usuário já tem.
+- Os binários são as ferramentas `pg_restore.exe` e `psql.exe`, que vêm no zip da EDB (PostgreSQL 17.12, Windows x86-64).
+- **A EDB republicou o pacote como build -3**: `postgresql-17.12-3-windows-x64-binaries.zip`, sha256 oficial `6ae24657…c7b04ef4`.
+  - O hash calculado pelo usuário é igual ao oficial.
+  - Reverificado aqui: `pg_restore.exe` importa `libzstd.dll` (presente no zip) e `libintl-9.dll` (presente); `VCRUNTIME140.dll` continua não incluso.
+  - A pasta de topo do zip continua sendo `pgsql`.
+  - O hash da build -2 informado antes está obsoleto.
+
+### 0.9 S9: carga remota executada pelo usuário e validada (2026-12-04 ~20:00 UTC)
+
+**Carga:** o usuário executou o kit no Windows (EDB 17.12-3, Session Pooler `aws-0-sa-east-1`).
+- O destino antes da carga tinha 0 usuários, 65 migrations e `homolog_guard` presente.
+- O guard do `21_wipe.sql` passou: impressão digital `743c2c56`.
+- `22_post_load.sql` verificou **47 FKs, zero órfãos**.
+
+**Validação feita por mim (MCP e REST)**
+- **`validate_counts.sql` no remoto é idêntico, nas 35 linhas, ao ensaio local** (`vc_local1.txt`): as 33 tabelas, com contagem e checksum de todas as colunas não geradas.
+  - Como o ensaio local já havia sido comparado byte a byte com o arquivo do backup, o remoto é igual ao backup.
+  - Os 14 usuários têm hash `$2a$` (senhas preservadas), e **os 14 são barrados (403) pelo hook**.
+- **Schema:** impressão digital ainda `743c2c56` (a carga não alterou o schema); 65 migrations; md5 do hook inalterado; allowlist vazia; nenhuma conta de teste.
+- **Auth:** `auth.sessions`, `refresh_tokens` e `one_time_tokens` = 0 (não migrados; todos precisarão entrar de novo). `disable_signup=true`; só o provedor e-mail está ativo, e os 3 usuários Google não conseguem entrar até a Fase 5.
+- **REST anônimo nas 30 tabelas:** só `app_settings` (1 linha) e `plan_settings` (5) aparecem; nenhum dado pessoal visível.
+- **Storage:** 0 objetos (é a Fase 3); listagem anônima vazia nos 6 buckets.
+- **RPC anônimo:** `get_receituario_quota` → 401.
+- **Isolamento:** `cron`, `vault`, `net` e Edge Functions continuam vazios.
+
+**Limpeza do container (fim da Fase 2)**
+- Apagados: a cópia do backup enviada, o `synth.backup` e as senhas dos testes locais (`s4`, `s5`).
+- Volumes da stack local destruídos com `supabase stop --no-backup`.
+- Ficam apenas agregados (contagens e md5) e scripts sem dados.
+
+**Pendências registradas**
+- SMTP: o usuário confere visualmente (não é verificável por API).
+- Fase 3 (Storage), Fase 4/4A e seguintes só com nova autorização.
 2. V6 (outros) e V7 (limpeza das sondas).
 3. E (ensaio local com o backup real, incluindo a prova de escrita anônima em `webhook_events`).
 4. K (kit).
